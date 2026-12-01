@@ -1,6 +1,6 @@
 "use client"
 
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { AdminOrderView } from "@/lib/admin-api-types"
 import { Card, CardContent, CardHeader } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -22,10 +22,10 @@ import { format } from "date-fns"
 import { cn } from "@/lib/utils"
 
 interface OrderCardProps {
-  order: Doc<"orders">
-  onViewDetails: (order: Doc<"orders">) => void
-  onUpdateStatus: (order: Doc<"orders">) => void
-  onDelete: (order: Doc<"orders">) => void
+  order: AdminOrderView
+  onViewDetails: (order: AdminOrderView) => void
+  onUpdateStatus: (order: AdminOrderView) => void
+  onDelete: (order: AdminOrderView) => void
 }
 
 export const OrderCard = ({

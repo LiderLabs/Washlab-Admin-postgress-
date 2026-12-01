@@ -1,9 +1,9 @@
 'use client';
 import AdminReportDetail from './AdminReportDetail';
 
-import { useState, useMemo, Suspense } from 'react';
-import { usePaginatedQuery, useQuery } from 'convex/react';
-import { api } from '@liderlabs/washlab-backend/api';
+import { useState, useMemo, useEffect, Suspense } from 'react';
+import { useAuth } from '@clerk/nextjs';
+import { fetchApi } from '@/lib/api-client';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
@@ -16,7 +16,7 @@ import { DateRangePicker } from '@/components/ui/DateRangePicker';
 import {
   Download, TrendingUp, TrendingDown, Eye, BarChart2,
   ArrowLeft, Target, CheckCircle2, XCircle,
-  ChevronLeft, ChevronRight,
+  ChevronLeft, ChevronRight, Loader2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -31,6 +31,40 @@ import { useSearchParams } from 'next/navigation';
 // ─────────────────────────────────────────────────────────────────────────────
 
 const WEEK_OPTS = { weekStartsOn: 0 } as const; // 0 = Sunday
+
+type DailyReport = {
+  id: string;
+  _id: string;
+  branchId: string;
+  branchName: string;
+  reportDate: string;
+  attendantsOnShift: string[];
+  totalTokensUsed: number;
+  voucherBreakdown: Array<{ count: number; totalDiscountPesewas: number; discountType: string }>;
+  cashGhs: number;
+  mobileMoneyGhs: number;
+  cardGhs: number;
+  totalRevenueGhs: number;
+  outstandingAmountGhs: number;
+  outstandingOrderCount: number;
+  freeWashCount: number;
+  status: string;
+};
+type Branch = { id: string; _id: string; name: string };
+type WeeklyBranchStat = { branchId: string; branchName: string; weeklyOrders: number; weeklyTarget: number };
+type WeeklyHistoryRow = { period: string; orders: number; revenue: number; weekStart: number };
+
+async function fetchAllDailyReports(token: string, query: URLSearchParams) {
+  const reports: DailyReport[] = [];
+  for (let offset = 0; ; offset += 200) {
+    const params = new URLSearchParams(query);
+    params.set('limit', '200');
+    params.set('offset', String(offset));
+    const page = await fetchApi<DailyReport[]>(`/v1/admin/reports?${params.toString()}`, { token });
+    reports.push(...page);
+    if (page.length < 200) return reports;
+  }
+}
 
 /** Get the "W-number" for a Sunday-start week (week 1 = first week containing Jan 1) */
 function getSundayWeekNumber(date: Date): number {
@@ -100,8 +134,13 @@ function WeeklyReportsPage({ onBack }: { onBack: () => void }) {
   const weekYear  = weekStart.getFullYear();
 
   const isCurrentWeek = isSameWeek(selectedWeek, new Date(), WEEK_OPTS);
+  const { getToken, isLoaded, isSignedIn } = useAuth();
+  const [weeklyStats, setWeeklyStats] = useState<WeeklyBranchStat[] | null>(null);
+  const [historyRows, setHistoryRows] = useState<WeeklyHistoryRow[]>([]);
+  const [weeklyError, setWeeklyError] = useState<string | null>(null);
+  const [weeklyLoading, setWeeklyLoading] = useState(true);
+  const [historyLoading, setHistoryLoading] = useState(true);
 
-  // UTC-aligned timestamps to match the backend's Sunday-start window
   const weekStartUtcMs = Date.UTC(
     weekStart.getFullYear(),
     weekStart.getMonth(),
@@ -115,16 +154,111 @@ function WeeklyReportsPage({ onBack }: { onBack: () => void }) {
     23, 59, 59, 999,
   );
 
-  const weeklyStats = useQuery(
-    (api as any).admin.getWeeklyOrderStats,
-    isCurrentWeek ? {} : { weekStart: weekStartUtcMs, weekEnd: weekEndUtcMs },
-  ) ?? [];
+  useEffect(() => {
+    let active = true;
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      setWeeklyStats([]);
+      setWeeklyError("Sign in to view weekly reports.");
+      setWeeklyLoading(false);
+      return;
+    }
 
-  const trends = useQuery((api as any).analytics.getRevenueTrends, { period: 'weekly', days: 84 }) ?? [];
+    const load = async () => {
+      setWeeklyLoading(true);
+      try {
+        const token = await getToken();
+        if (!token) throw new Error("Unable to get an authentication token");
+        const params = new URLSearchParams({
+          weekStart: String(weekStartUtcMs),
+          weekEnd: String(weekEndUtcMs),
+        });
+        const stats = await fetchApi<WeeklyBranchStat[]>(`/v1/admin/analytics/weekly?${params}`, { token });
+        if (active) {
+          setWeeklyStats(stats);
+          setWeeklyError(null);
+        }
+      } catch (error) {
+        if (active) {
+          setWeeklyStats([]);
+          setWeeklyError(error instanceof Error ? error.message : "Unable to load weekly report");
+        }
+      } finally {
+        if (active) setWeeklyLoading(false);
+      }
+    };
+    void load();
+    return () => { active = false; };
+  }, [getToken, isLoaded, isSignedIn, weekStartUtcMs, weekEndUtcMs]);
+
+  useEffect(() => {
+    let active = true;
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      setHistoryRows([]);
+      setHistoryLoading(false);
+      return;
+    }
+
+    const loadHistory = async () => {
+      setHistoryLoading(true);
+      try {
+        const token = await getToken();
+        if (!token) throw new Error("Unable to get an authentication token");
+        const now = new Date();
+        const start = startOfWeek(subWeeks(now, 11), WEEK_OPTS);
+        const end = endOfWeek(now, WEEK_OPTS);
+        const startDate = format(start, "yyyy-MM-dd");
+        const endDate = format(end, "yyyy-MM-dd");
+        const startMs = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
+        const endMs = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate(), 23, 59, 59, 999);
+        const paymentsParams = new URLSearchParams({ startDate, endDate });
+        const ordersParams = new URLSearchParams({ startDate: String(startMs), endDate: String(endMs) });
+        const [payments, orders] = await Promise.all([
+          fetchApi<{ byDay: Record<string, number> }>(`/v1/admin/analytics/payments?${paymentsParams}`, { token }),
+          fetchApi<{ ordersByDay: Record<string, number> }>(`/v1/admin/analytics/overview?${ordersParams}`, { token }),
+        ]);
+        const buckets = new Map<string, WeeklyHistoryRow>();
+        for (let index = 0; index < 12; index += 1) {
+          const week = startOfWeek(subWeeks(now, index), WEEK_OPTS);
+          const period = `W${getSundayWeekNumber(week)} ${week.getFullYear()}`;
+          buckets.set(period, {
+            period,
+            orders: 0,
+            revenue: 0,
+            weekStart: Date.UTC(week.getFullYear(), week.getMonth(), week.getDate()),
+          });
+        }
+        const weekForDate = (day: string) => {
+          const date = startOfWeek(new Date(`${day}T12:00:00`), WEEK_OPTS);
+          return `W${getSundayWeekNumber(date)} ${date.getFullYear()}`;
+        };
+        for (const [day, count] of Object.entries(orders.ordersByDay)) {
+          const row = buckets.get(weekForDate(day));
+          if (row) row.orders += count;
+        }
+        for (const [day, revenue] of Object.entries(payments.byDay)) {
+          const row = buckets.get(weekForDate(day));
+          if (row) row.revenue += revenue;
+        }
+        const rows = [...buckets.values()].sort((a, b) => b.weekStart - a.weekStart);
+        if (active) setHistoryRows(rows);
+      } catch (error) {
+        if (active) {
+          setHistoryRows([]);
+          setWeeklyError(error instanceof Error ? error.message : "Unable to load weekly history");
+        }
+      } finally {
+        if (active) setHistoryLoading(false);
+      }
+    };
+    void loadHistory();
+    return () => { active = false; };
+  }, [getToken, isLoaded, isSignedIn]);
 
   // Sort by completion % descending; no-target branches last
   const branchRows = useMemo(() => {
-    const rows = (weeklyStats as any[]).map((s: any) => {
+    const rows = (weeklyStats ?? []).map((s) => {
       const target = s.weeklyTarget ?? 0;
       const orders = s.weeklyOrders ?? 0;
       const pct    = target > 0 ? (orders / target) * 100 : null;
@@ -140,7 +274,6 @@ function WeeklyReportsPage({ onBack }: { onBack: () => void }) {
     });
   }, [weeklyStats]);
 
-  const historyRows   = useMemo(() => [...(trends as any[])].reverse().slice(0, 12), [trends]);
   const completedWeeks = historyRows.slice(1);
   const avgOrders     = completedWeeks.length > 0
     ? Math.round(completedWeeks.reduce((s: number, r: any) => s + r.orders, 0) / completedWeeks.length) : 0;
@@ -200,6 +333,7 @@ function WeeklyReportsPage({ onBack }: { onBack: () => void }) {
             <h1 className="text-xl font-bold text-foreground">Weekly Target Reports</h1>
             <p className="text-xs text-muted-foreground">Branch targets and weekly performance</p>
           </div>
+          {weeklyError && <p className="text-sm text-destructive">{weeklyError}</p>}
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           {activeTab === 'current' && (
@@ -239,7 +373,11 @@ function WeeklyReportsPage({ onBack }: { onBack: () => void }) {
               </span>
             )}
           </div>
-          {branchRows.length === 0 ? (
+          {weeklyLoading ? (
+            <Card><CardContent className="flex items-center justify-center py-16 text-muted-foreground">
+              <Loader2 className="w-5 h-5 mr-2 animate-spin" />Loading weekly performance...
+            </CardContent></Card>
+          ) : branchRows.length === 0 ? (
             <Card><CardContent className="flex flex-col items-center justify-center py-16 text-muted-foreground">
               <Target className="w-10 h-10 mb-3 opacity-20" /><p className="text-sm">No branch data available.</p>
             </CardContent></Card>
@@ -310,7 +448,11 @@ function WeeklyReportsPage({ onBack }: { onBack: () => void }) {
               </div>
             </div>
           )}
-          {historyRows.length === 0 ? (
+          {historyLoading ? (
+            <Card><CardContent className="flex items-center justify-center py-16 text-muted-foreground">
+              <Loader2 className="w-5 h-5 mr-2 animate-spin" />Loading weekly history...
+            </CardContent></Card>
+          ) : historyRows.length === 0 ? (
             <Card><CardContent className="flex flex-col items-center justify-center py-16 text-muted-foreground">
               <BarChart2 className="w-10 h-10 mb-3 opacity-20" /><p className="text-sm">No history available yet.</p>
             </CardContent></Card>
@@ -420,155 +562,161 @@ const AdminReportsOverview = ({ onViewReport, onWeeklyReports }: {
   onViewReport?: (id: string) => void
   onWeeklyReports: () => void
 }) => {
+  const { getToken, isLoaded, isSignedIn } = useAuth();
   const [dateFrom, setDateFrom] = useState<Date>(subDays(new Date(), 6));
   const [dateTo, setDateTo]     = useState<Date>(new Date());
   const [selectedBranch, setSelectedBranch] = useState('all');
   const [showAllReports, setShowAllReports] = useState(false);
-
-  const branchesRaw = useQuery(api.admin.getBranches, { paginationOpts: { numItems: 100, cursor: null } } as any) ?? [];
-  const branches    = Array.isArray(branchesRaw) ? branchesRaw : (branchesRaw as any)?.page ?? [];
-  const branchMap   = Object.fromEntries(branches.map((b: any) => [b._id, b.name]));
-
-  const { results: ordersPages } = usePaginatedQuery(api.admin.getOrders, {} as any, { initialNumItems: 200 });
-  const orders = ordersPages?.flat() ?? [];
-
-  const allRecentReports = useQuery(
-    (api as any).dailyReports.getAll,
-    {
-      startDate: format(subDays(new Date(), 365 * 5), 'yyyy-MM-dd'),
-      endDate:   format(new Date(), 'yyyy-MM-dd'),
-      ...(selectedBranch !== 'all' ? { branchId: selectedBranch } : {}),
-      limit: 1000,
-    }
-  ) ?? [];
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [allRecentReports, setAllRecentReports] = useState<DailyReport[] | null>(null);
+  const [dailyReports, setDailyReports] = useState<DailyReport[] | null>(null);
+  const [ordersByDay, setOrdersByDay] = useState<Record<string, number>>({});
+  const [totalOrders, setTotalOrders] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const branchMap = useMemo(() => Object.fromEntries(branches.map((branch) => [branch.id, branch.name])), [branches]);
 
   const startDateStr = format(dateFrom, 'yyyy-MM-dd');
   const endDateStr   = format(dateTo,   'yyyy-MM-dd');
 
-  const dailyReports = useQuery(
-    (api as any).dailyReports.getAll,
-    {
-      startDate: startDateStr,
-      endDate:   endDateStr,
-      ...(selectedBranch !== 'all' ? { branchId: selectedBranch } : {}),
-      limit: 1000,
-    }
-  ) ?? [];
-
   const startTs = new Date(dateFrom).setHours(0, 0, 0, 0);
   const endTs   = new Date(dateTo).setHours(23, 59, 59, 999);
 
-  const filtered = useMemo(() =>
-    orders.filter((o: any) =>
-      o._creationTime >= startTs && o._creationTime <= endTs &&
-      (selectedBranch === 'all' || o.branchId === selectedBranch)
-    ),
-    [orders, startTs, endTs, selectedBranch]
-  );
-
-  const prevFiltered = useMemo(() => {
-    const rangeMs   = dateTo.getTime() - dateFrom.getTime();
-    const prevStart = new Date(dateFrom.getTime() - rangeMs).getTime();
-    return orders.filter((o: any) => o._creationTime >= prevStart && o._creationTime < startTs);
-  }, [orders, startTs, dateFrom, dateTo]);
-
-  const stats = useMemo(() => {
-    const totalRevenue = (dailyReports as any[]).reduce((s: number, r: any) =>
-      s + (r.cashAmount || 0) + (r.mobileMoneylAmount || 0) + (r.cardAmount || 0) + (r.paystackAmount || 0), 0);
-    const mobileMoney  = (dailyReports as any[]).reduce((s: number, r: any) => s + (r.mobileMoneylAmount || 0), 0);
-    const card         = (dailyReports as any[]).reduce((s: number, r: any) => s + (r.cardAmount || 0) + (r.paystackAmount || 0), 0);
-    const cash         = (dailyReports as any[]).reduce((s: number, r: any) => s + (r.cashAmount || 0), 0);
-
-    const dDiff  = Math.max(1, Math.round((dateTo.getTime() - dateFrom.getTime()) / 86400000) + 1);
-    const dayMap: Record<string, { revenue: number; orders: number; mobileMoney: number; cash: number; card: number }> = {};
-    for (let i = dDiff - 1; i >= 0; i--) {
-      const d = format(subDays(dateTo, i), 'MMM d');
-      dayMap[d] = { revenue: 0, orders: 0, mobileMoney: 0, cash: 0, card: 0 };
+  useEffect(() => {
+    let active = true;
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      setBranches([]);
+      setAllRecentReports([]);
+      setLoadError("Sign in to view reports.");
+      return;
     }
 
-    (dailyReports as any[]).forEach((r: any) => {
-      const d = format(new Date(r.date), 'MMM d');
-      if (dayMap[d]) {
-        dayMap[d].revenue     += (r.cashAmount || 0) + (r.mobileMoneylAmount || 0) + (r.cardAmount || 0) + (r.paystackAmount || 0);
-        dayMap[d].mobileMoney += r.mobileMoneylAmount || 0;
-        dayMap[d].cash        += r.cashAmount || 0;
-        dayMap[d].card        += (r.cardAmount || 0) + (r.paystackAmount || 0);
+    const load = async () => {
+      try {
+        const token = await getToken();
+        if (!token) throw new Error("Unable to get an authentication token");
+        const recentQuery = new URLSearchParams({
+          startDate: format(subDays(new Date(), 365 * 5), "yyyy-MM-dd"),
+          endDate: format(new Date(), "yyyy-MM-dd"),
+        });
+        if (selectedBranch !== "all") recentQuery.set("branchId", selectedBranch);
+        const [branchRows, reports] = await Promise.all([
+          fetchApi<Branch[]>("/v1/admin/branches?limit=200&offset=0", { token }),
+          fetchAllDailyReports(token, recentQuery),
+        ]);
+        if (active) {
+          setBranches(branchRows);
+          setAllRecentReports(reports);
+          setLoadError(null);
+        }
+      } catch (error) {
+        if (active) {
+          setBranches([]);
+          setAllRecentReports([]);
+          setLoadError(error instanceof Error ? error.message : "Unable to load reports");
+        }
+      }
+    };
+    void load();
+    return () => { active = false; };
+  }, [getToken, isLoaded, isSignedIn, selectedBranch]);
+
+  useEffect(() => {
+    let active = true;
+    if (!isLoaded || !isSignedIn) return;
+
+    const load = async () => {
+      setDailyReports(null);
+      try {
+        const token = await getToken();
+        if (!token) throw new Error("Unable to get an authentication token");
+        const reportQuery = new URLSearchParams({ startDate: startDateStr, endDate: endDateStr });
+        const analyticsQuery = new URLSearchParams({ startDate: String(startTs), endDate: String(endTs) });
+        if (selectedBranch !== "all") {
+          reportQuery.set("branchId", selectedBranch);
+          analyticsQuery.set("branchId", selectedBranch);
+        }
+        const [reports, analytics] = await Promise.all([
+          fetchAllDailyReports(token, reportQuery),
+          fetchApi<{ totalOrders: number; ordersByDay: Record<string, number> }>(
+            `/v1/admin/analytics/overview?${analyticsQuery}`,
+            { token }
+          ),
+        ]);
+        if (active) {
+          setDailyReports(reports);
+          setOrdersByDay(analytics.ordersByDay);
+          setTotalOrders(analytics.totalOrders);
+          setLoadError(null);
+        }
+      } catch (error) {
+        if (active) {
+          setDailyReports([]);
+          setOrdersByDay({});
+          setTotalOrders(0);
+          setLoadError(error instanceof Error ? error.message : "Unable to load report analytics");
+        }
+      }
+    };
+    void load();
+    return () => { active = false; };
+  }, [getToken, isLoaded, isSignedIn, startDateStr, endDateStr, startTs, endTs, selectedBranch]);
+
+  const stats = useMemo(() => {
+    const reports = dailyReports ?? [];
+    const totalRevenue = reports.reduce((sum, report) => sum + report.totalRevenueGhs, 0);
+    const mobileMoney  = reports.reduce((sum, report) => sum + report.mobileMoneyGhs, 0);
+    const card         = reports.reduce((sum, report) => sum + report.cardGhs, 0);
+    const cash         = reports.reduce((sum, report) => sum + report.cashGhs, 0);
+
+    const dDiff  = Math.max(1, Math.round((dateTo.getTime() - dateFrom.getTime()) / 86400000) + 1);
+    const dayMap: Record<string, { date: string; revenue: number; orders: number; mobileMoney: number; cash: number; card: number }> = {};
+    for (let i = dDiff - 1; i >= 0; i--) {
+      const date = format(subDays(dateTo, i), 'yyyy-MM-dd');
+      dayMap[date] = { date: format(subDays(dateTo, i), 'MMM d'), revenue: 0, orders: ordersByDay[date] ?? 0, mobileMoney: 0, cash: 0, card: 0 };
+    }
+
+    reports.forEach((report) => {
+      const day = dayMap[report.reportDate];
+      if (day) {
+        day.revenue     += report.totalRevenueGhs;
+        day.mobileMoney += report.mobileMoneyGhs;
+        day.cash        += report.cashGhs;
+        day.card        += report.cardGhs;
       }
     });
-    filtered.forEach((o: any) => {
-      const d = format(new Date(o._creationTime), 'MMM d');
-      if (dayMap[d]) dayMap[d].orders += 1;
-    });
 
-    const chartData        = Object.entries(dayMap).map(([date, v]) => ({ date, ...v }));
+    const chartData        = Object.values(dayMap);
     const step             = dDiff <= 7 ? 1 : dDiff <= 30 ? 5 : 10;
     const chartDataLabeled = chartData.map((d, i) => ({ ...d, displayDate: i % step === 0 ? d.date : '' }));
 
-    const totalTokens = (dailyReports as any[])
-      .filter((r: any) => r.status === 'submitted' || r.status === 'submitted_with_outstanding')
-      .reduce((s: number, r: any) => s + (r.totalTokensUsed || 0), 0);
+    const totalTokens = reports
+      .filter((report) => report.status === 'submitted' || report.status === 'submitted_with_outstanding')
+      .reduce((sum, report) => sum + report.totalTokensUsed, 0);
 
-    return { totalRevenue, mobileMoney, card, cash, chartData: chartDataLabeled, totalTokens, totalOrders: filtered.length };
-  }, [filtered, prevFiltered, dateFrom, dateTo, dailyReports]);
+    return { totalRevenue, mobileMoney, card, cash, chartData: chartDataLabeled, totalTokens, totalOrders };
+  }, [dateFrom, dateTo, dailyReports, ordersByDay, totalOrders]);
 
   const exportCSV = () => {
+    if (!dailyReports) return;
     const rows: (string | number)[][] = [
-      ['Date', 'Branch', 'Attendants', 'Tokens Used', 'Token Value (GHS)', 'Unpaid Amount (GHS)', 'Outstanding Payment Received (GHS)', 'Cash (GHS)', 'Mobile Money (GHS)', 'Card (GHS)', 'Total Revenue (GHS)', 'End of Day Total (GHS)', 'Vouchers Used', 'Status'],
-      ...(dailyReports as any[]).map((r: any) => {
-        const cash         = r.cashAmount || 0;
-        const mobile       = r.mobileMoneylAmount || 0;
-        const card         = (r.cardAmount || 0) + (r.paystackAmount || 0);
-        const totalRevenue = cash + mobile + card;
-
-        const washerPrice  = r.washerPrice || 25;
-        const dryerPrice   = r.dryerPrice  || 25;
-        const reportDateStart = new Date(r.date + 'T00:00:00.000Z').getTime();
-        const reportDateEnd   = new Date(r.date + 'T23:59:59.999Z').getTime();
-        const dayOrders       = orders.filter((o: any) =>
-          o.branchId === r.branchId &&
-          o._creationTime >= reportDateStart &&
-          o._creationTime <= reportDateEnd
-        );
-        const unpaidTokenValue = dayOrders
-          .filter((o: any) => o.paymentStatus !== 'paid')
-          .reduce((s: number, o: any) => s + (o.finalPrice || 0), 0);
-        const tokenValue   = ((r.washerTokensUsed || 0) * washerPrice)
-                           + ((r.dryerTokensUsed  || 0) * dryerPrice)
-                           + unpaidTokenValue;
-
-        const unpaidAmt = dayOrders
-          .filter((o: any) => o.paymentStatus !== 'paid')
-          .reduce((s: number, o: any) => s + Math.max(0, (o.finalPrice || 0) - (o.amountPaid || 0)), 0);
-
-        const outstandingReceived = r.outstandingRecovered || orders
-          .filter((o: any) =>
-            o.branchId === r.branchId &&
-            o.paymentStatus === 'paid' &&
-            o._creationTime < reportDateStart &&
-            o._updatedAt >= reportDateStart &&
-            o._updatedAt <= reportDateEnd
-          )
-          .reduce((s: number, o: any) => s + (o.finalPrice || 0), 0);
-
-        const vouchersUsed = (r.voucherBreakdown || []).reduce((s: number, v: any) => s + v.count, 0)
-                           || r.vouchersUsed || r.freeWashCount || 0;
-        const statusLabel  = r.status === 'submitted' ? 'Closed'
-                           : r.status === 'submitted_with_outstanding' ? 'Outstanding'
-                           : 'Draft';
-
+      ['Date', 'Branch', 'Attendants', 'Tokens Used', 'Cash (GHS)', 'Mobile Money (GHS)', 'Card (GHS)', 'Reported Revenue (GHS)', 'Outstanding Amount (GHS)', 'Outstanding Orders', 'Vouchers Used', 'Status'],
+      ...dailyReports.map((report) => {
+        const vouchersUsed = report.voucherBreakdown.reduce((sum, voucher) => sum + voucher.count, 0);
+        const statusLabel = report.status === 'submitted' ? 'Closed'
+          : report.status === 'submitted_with_outstanding' ? 'Outstanding'
+          : 'Draft';
         return [
-          r.date,
-          r.branchName || branchMap[r.branchId] || '',
-          (r.attendantsOnShift || []).join(' | '),
-          r.totalTokensUsed || 0,
-          tokenValue.toFixed(2),
-          unpaidAmt.toFixed(2),
-          outstandingReceived.toFixed(2),
-          cash.toFixed(2),
-          mobile.toFixed(2),
-          card.toFixed(2),
-          totalRevenue.toFixed(2),
-          (totalRevenue + (outstandingReceived || 0)).toFixed(2),
+          report.reportDate,
+          report.branchName || branchMap[report.branchId] || '',
+          report.attendantsOnShift.join(' | '),
+          report.totalTokensUsed,
+          report.cashGhs.toFixed(2),
+          report.mobileMoneyGhs.toFixed(2),
+          report.cardGhs.toFixed(2),
+          report.totalRevenueGhs.toFixed(2),
+          report.outstandingAmountGhs.toFixed(2),
+          report.outstandingOrderCount,
           vouchersUsed,
           statusLabel,
         ];
@@ -593,14 +741,15 @@ const AdminReportsOverview = ({ onViewReport, onWeeklyReports }: {
             <SelectTrigger className="w-36 text-sm"><SelectValue placeholder="All Branches" /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Branches</SelectItem>
-              {branches.map((b: any) => (<SelectItem key={b._id} value={b._id}>{b.name}</SelectItem>))}
+              {branches.map((branch) => (<SelectItem key={branch.id} value={branch.id}>{branch.name}</SelectItem>))}
             </SelectContent>
           </Select>
-          <Button variant="outline" size="sm" onClick={exportCSV}>
+          <Button variant="outline" size="sm" onClick={exportCSV} disabled={!dailyReports}>
             <Download className="w-4 h-4 mr-1.5" /> Export
           </Button>
         </div>
       </div>
+      {loadError && <p className="text-sm text-destructive">{loadError}</p>}
 
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <StatCard title="Tokens Sold"   value={stats.totalTokens} />
@@ -681,7 +830,9 @@ const AdminReportsOverview = ({ onViewReport, onWeeklyReports }: {
         <CardHeader className="pb-3">
           <div className="flex items-center justify-between">
             <CardTitle className="text-base font-semibold">Recent Daily Reports</CardTitle>
-            <Button variant="link" size="sm" className="text-primary text-xs p-0 h-auto" onClick={() => setShowAllReports(v => !v)}>{showAllReports ? 'Show Less' : `View All (${(allRecentReports as any[]).length})`}</Button>
+            <Button variant="link" size="sm" className="text-primary text-xs p-0 h-auto" onClick={() => setShowAllReports(v => !v)} disabled={!allRecentReports}>
+              {showAllReports ? 'Show Less' : `View All (${allRecentReports?.length ?? 0})`}
+            </Button>
           </div>
         </CardHeader>
         <CardContent className="p-0">
@@ -695,33 +846,36 @@ const AdminReportsOverview = ({ onViewReport, onWeeklyReports }: {
                 </tr>
               </thead>
               <tbody>
-                {((allRecentReports as any[]) || []).slice(0, showAllReports ? undefined : 10).map((r: any) => (
-                  <tr key={r._id} className="border-b border-border hover:bg-muted/20 transition-colors">
-                    <td className="px-4 py-3 text-sm font-medium text-foreground">{format(new Date(r.date), 'MMM d, yyyy')}</td>
-                    <td className="px-4 py-3 text-sm text-foreground">{r.branchName || branchMap[r.branchId] || '—'}</td>
-                    <td className="px-4 py-3 text-sm text-muted-foreground">{(r.attendantsOnShift || []).join(', ') || '—'}</td>
+                {(allRecentReports ?? []).slice(0, showAllReports ? undefined : 10).map((report) => (
+                  <tr key={report.id} className="border-b border-border hover:bg-muted/20 transition-colors">
+                    <td className="px-4 py-3 text-sm font-medium text-foreground">{format(new Date(report.reportDate), 'MMM d, yyyy')}</td>
+                    <td className="px-4 py-3 text-sm text-foreground">{report.branchName || branchMap[report.branchId] || '—'}</td>
+                    <td className="px-4 py-3 text-sm text-muted-foreground">{report.attendantsOnShift.join(', ') || '—'}</td>
                     <td className="px-4 py-3 text-sm font-medium text-foreground">
-                      {r.status === 'submitted' || r.status === 'submitted_with_outstanding'
-                        ? (r.totalTokensUsed ?? 0)
+                      {report.status === 'submitted' || report.status === 'submitted_with_outstanding'
+                        ? report.totalTokensUsed
                         : <span className="text-muted-foreground italic text-xs">Draft</span>}
                     </td>
                     <td className="px-4 py-3 text-sm font-semibold text-foreground">
-                      GHS {((r.cashAmount || 0) + (r.mobileMoneylAmount || 0) + (r.cardAmount || 0) + (r.paystackAmount || 0)).toFixed(2)}
+                      GHS {report.totalRevenueGhs.toFixed(2)}
                     </td>
                     <td className="px-4 py-3">
-                      <Badge variant="secondary" className={`text-xs capitalize ${r.status === 'submitted_with_outstanding' ? 'bg-orange-100 text-orange-700 border-orange-200' : r.status === 'submitted' ? 'bg-green-100 text-green-700 border-green-200' : 'bg-amber-100 text-amber-700 border-amber-200'}`}>
-                        {r.status === 'submitted_with_outstanding' ? 'Outstanding' : r.status === 'submitted' ? 'Closed' : 'Draft'}
+                      <Badge variant="secondary" className={`text-xs capitalize ${report.status === 'submitted_with_outstanding' ? 'bg-orange-100 text-orange-700 border-orange-200' : report.status === 'submitted' ? 'bg-green-100 text-green-700 border-green-200' : 'bg-amber-100 text-amber-700 border-amber-200'}`}>
+                        {report.status === 'submitted_with_outstanding' ? 'Outstanding' : report.status === 'submitted' ? 'Closed' : 'Draft'}
                       </Badge>
                     </td>
                     <td className="px-4 py-3">
-                      <button onClick={() => onViewReport?.(r._id)} className="text-xs font-semibold text-primary hover:underline flex items-center gap-1">
+                      <button onClick={() => onViewReport?.(report.id)} className="text-xs font-semibold text-primary hover:underline flex items-center gap-1">
                         <Eye className="w-3 h-3" /> View Details
                       </button>
                     </td>
                   </tr>
                 ))}
-                {(allRecentReports as any[]).length === 0 && (
+                {allRecentReports?.length === 0 && (
                   <tr><td colSpan={7} className="px-4 py-12 text-center text-sm text-muted-foreground">No reports found.</td></tr>
+                )}
+                {allRecentReports === null && (
+                  <tr><td colSpan={7} className="px-4 py-8 text-center text-sm text-muted-foreground"><Loader2 className="inline h-4 w-4 animate-spin mr-2" />Loading reports…</td></tr>
                 )}
               </tbody>
             </table>

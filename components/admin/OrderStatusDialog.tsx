@@ -1,6 +1,6 @@
 "use client"
 
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { AdminOrderView } from "@/lib/admin-api-types"
 import {
   Dialog,
   DialogContent,
@@ -24,7 +24,7 @@ import { ArrowRight } from "lucide-react"
 import { useState } from "react"
 
 interface OrderStatusDialogProps {
-  order: Doc<"orders"> | null
+  order: AdminOrderView | null
   open: boolean
   onOpenChange: (open: boolean) => void
   onUpdate: (orderId: string, newStatus: string, notes?: string) => void

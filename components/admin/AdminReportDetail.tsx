@@ -1,7 +1,8 @@
 'use client';
 
-import { useQuery } from 'convex/react';
-import { api } from '@liderlabs/washlab-backend/api';
+import { useEffect, useState } from 'react';
+import { useAuth } from '@clerk/nextjs';
+import { fetchApi } from '@/lib/api-client';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { format } from 'date-fns';
@@ -17,22 +18,40 @@ interface ReportDetailProps {
   onBack?: () => void;
 }
 
+type ReportVoucher = {
+  name: string;
+  code: string;
+  count: number;
+  discountType: string;
+  discountValue?: number;
+  totalDiscountPesewas: number;
+  totalDiscount: number;
+};
+type DailyReport = {
+  id: string;
+  branchId: string;
+  branchName: string;
+  reportDate: string;
+  attendantsOnShift: string[];
+  washerTokensUsed: number;
+  dryerTokensUsed: number;
+  voucherBreakdown: ReportVoucher[];
+  cashGhs: number;
+  mobileMoneyGhs: number;
+  cardGhs: number;
+  totalRevenueGhs: number;
+  soapUnitsUsed: number;
+  technicalFaultCount: number;
+  technicalFaultNotes: string | null;
+  outstandingAmountGhs: number;
+  outstandingOrderCount: number;
+  status: string;
+  notes: string | null;
+  createdAt: string;
+};
+
 function fmt(n: number) {
   return `GHS ${n.toFixed(2)}`;
-}
-
-function serviceLabel(st: string) {
-  if (st === 'wash_only') return 'Wash Only';
-  if (st === 'wash_and_dry') return 'Wash & Dry';
-  if (st === 'dry_only') return 'Dry Only';
-  return st;
-}
-
-function methodLabel(m: string) {
-  if (m === 'mobile_money') return 'Mobile Money';
-  if (m === 'card') return 'Card';
-  if (m === 'cash') return 'Cash';
-  return m;
 }
 
 function discountTypeBadge(type: string) {
@@ -62,60 +81,65 @@ function parseFaults(raw: string): Array<{ machineName: string; serialNumber?: s
 }
 
 const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
-  const report = useQuery(
-    (api as any).dailyReports.getById,
-    reportId ? { reportId } : 'skip'
-  );
-  const liveData = useQuery(
-    (api as any).dailyReports.getAutoData,
-    report ? { branchId: report.branchId, date: report.date } : 'skip'
-  );
+  const { getToken, isLoaded, isSignedIn } = useAuth();
+  const [report, setReport] = useState<DailyReport | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const outstandingData = useQuery(
-    (api as any).dailyReports.getOutstandingOrders,
-    reportId ? { reportId } : 'skip'
-  );
+  useEffect(() => {
+    let active = true;
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      setLoadError("Sign in to view this report.");
+      return;
+    }
+
+    const load = async () => {
+      try {
+        const token = await getToken();
+        if (!token) throw new Error("Unable to get an authentication token");
+        const result = await fetchApi<DailyReport>(`/v1/admin/reports/${encodeURIComponent(reportId)}`, { token });
+        if (active) {
+          setReport(result);
+          setLoadError(null);
+        }
+      } catch (error) {
+        if (active) setLoadError(error instanceof Error ? error.message : "Unable to load report");
+      }
+    };
+    void load();
+    return () => { active = false; };
+  }, [getToken, isLoaded, isSignedIn, reportId]);
 
   if (!report) {
     return (
       <div className="flex items-center justify-center min-h-[300px]">
-        <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+        {loadError
+          ? <p className="text-sm text-destructive">{loadError}</p>
+          : <div className="w-6 h-6 border-2 border-primary border-t-transparent rounded-full animate-spin" />}
       </div>
     );
   }
 
-  const cashAmount   = report.cashAmount || 0;
-  const mobileAmount = report.mobileMoneylAmount || 0;
-  const cardAmount   = (report.cardAmount || 0) + (report.paystackAmount || 0);
+  const cashAmount = report.cashGhs;
+  const mobileAmount = report.mobileMoneyGhs;
+  const cardAmount = report.cardGhs;
 
   // Day's own payments � shown in Payment Breakdown
-  const dayRevenue = cashAmount + mobileAmount + cardAmount;
+  const dayRevenue = report.totalRevenueGhs;
 
-  const voucherBreakdown: any[]  = report.voucherBreakdown || [];
-  const totalVoucherDiscount     = voucherBreakdown.reduce((s: number, v: any) => s + (v.totalDiscount || 0), 0);
-  const outstandingOrders: any[] = outstandingData?.outstanding ?? [];
-  const receivedOrders: any[]    = outstandingData?.received ?? [];
-  const outstandingTotal         = outstandingOrders.reduce((s, o) => s + (o.finalPrice || 0), 0);
-  const receivedTotal            = receivedOrders.reduce((s, o) => s + (o.amount || 0), 0);
+  const voucherBreakdown = (report.voucherBreakdown ?? []).map((voucher) => ({
+    ...voucher,
+    totalDiscount: voucher.totalDiscountPesewas / 100,
+  }));
+  const totalVoucherDiscount = voucherBreakdown.reduce((sum, voucher) => sum + voucher.totalDiscount, 0);
+  const outstandingTotal = report.outstandingAmountGhs;
 
-  // End of Day Total = day's payments + any outstanding recovered today
-  const endOfDayTotal = dayRevenue + receivedTotal;
+  const endOfDayTotal = dayRevenue;
 
   const statusText = report.status === 'submitted_with_outstanding' ? 'Outstanding'
     : report.status === 'submitted' ? 'Closed' : 'Open';
 
   const faults = parseFaults(report.technicalFaultNotes || '')
-
-  // -- Token revenue: prefer liveData (exact per-service prices per order) ------
-  // liveData.washerTokenRevenue / dryerTokenRevenue are calculated in getAutoData
-  // using the actual branchServices price for each order � so "Big Wash" at GHS 50
-  // shows GHS 50, not the wash_only fallback of GHS 35.
-  // Fall back to the old formula only if liveData hasn't loaded yet.
-  const washerTokenRevenue = liveData?.washerTokenRevenue
-    ?? (report.washerTokensUsed || 0) * (report.washerPrice || 25);
-  const dryerTokenRevenue = liveData?.dryerTokenRevenue
-    ?? (report.dryerTokensUsed || 0) * (report.dryerPrice || 25);
-  const totalTokenRevenue = washerTokenRevenue + dryerTokenRevenue;
 
   const exportPDF = () => {
     const w = window.open('', '_blank');
@@ -126,24 +150,7 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
         <td style="padding:6px 8px">${v.name}</td>
         <td style="padding:6px 8px;font-family:monospace">${v.code}</td>
         <td style="padding:6px 8px;text-align:center">${v.count}</td>
-        <td style="padding:6px 8px;text-align:right">${v.discountType === 'loyalty' ? `${v.totalDiscount} pts` : fmt(v.totalDiscount)}</td>
-      </tr>`
-    ).join('');
-
-    const outstandingRows = outstandingOrders.map((o: any) =>
-      `<tr>
-        <td style="padding:6px 8px;font-family:monospace">${o.orderNumber}</td>
-        <td style="padding:6px 8px"><strong>${o.customerName}</strong><br/><span style="color:#6b7280;font-size:12px">${o.customerPhone}</span></td>
-        <td style="padding:6px 8px">${serviceLabel(o.serviceType)}</td>
-        <td style="padding:6px 8px;text-align:right;font-weight:600">${fmt(o.finalPrice)}</td>
-      </tr>`
-    ).join('');
-
-    const receivedRows = receivedOrders.map((o: any) =>
-      `<tr>
-        <td style="padding:6px 8px">${methodLabel(o.paymentMethod)}</td>
-        <td style="padding:6px 8px;text-align:right;font-weight:600">${fmt(o.amount)}</td>
-        <td style="padding:6px 8px;color:#6b7280">${format(new Date(o.orderDate), 'MMM d')}</td>
+        <td style="padding:6px 8px;text-align:right">${fmt(v.totalDiscount)}</td>
       </tr>`
     ).join('');
 
@@ -157,7 +164,7 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
     ).join('');
 
     w.document.write(`
-      <html><head><title>WashLab Report � ${report.branchName} ${report.date}</title>
+      <html><head><title>WashLab Report � ${report.branchName} ${report.reportDate}</title>
       <style>
         *{box-sizing:border-box}
         body{font-family:system-ui,sans-serif;padding:40px;color:#111;max-width:900px;margin:0 auto}
@@ -185,28 +192,26 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
         @media print{body{padding:20px}}
       </style></head><body>
 
-      <h1>${report.branchName} � ${format(new Date(report.date), 'd MMMM yyyy')}</h1>
+      <h1>${report.branchName} - ${format(new Date(report.reportDate), 'd MMMM yyyy')}</h1>
       <div class="meta">
         <span class="badge">Status: ${statusText}</span>
         <span>Attendants: ${(report.attendantsOnShift || []).join(', ') || '�'}</span>
-        <span>Last updated: ${format(new Date(report._creationTime), 'h:mm a')}</span>
+        <span>Last updated: ${format(new Date(report.createdAt), 'h:mm a')}</span>
       </div>
 
       <div class="total-block">
-        <div class="total-label">End of Day Total</div>
+        <div class="total-label">Reported Revenue</div>
         <div class="total-value">GHS ${endOfDayTotal.toFixed(2)}</div>
-        ${receivedTotal > 0 ? `<div class="total-sub">Includes GHS ${receivedTotal.toFixed(2)} outstanding recovered � Day payments: GHS ${dayRevenue.toFixed(2)}</div>` : ''}
       </div>
 
       <!-- Payment Breakdown (day only) -->
       <div class="section">
-        <h2>Payment Breakdown (Today's Orders)</h2>
+        <h2>Reported Payments</h2>
         <div class="pay-row"><span>Mobile Money</span><span>${fmt(mobileAmount)}</span></div>
         <div class="pay-row"><span>Card / Paystack</span><span>${fmt(cardAmount)}</span></div>
         <div class="pay-row"><span>Cash</span><span>${fmt(cashAmount)}</span></div>
         <div class="pay-row"><span>Day Subtotal</span><span>${fmt(dayRevenue)}</span></div>
-        ${receivedTotal > 0 ? `<div class="pay-row"><span>+ Outstanding Recovered</span><span>${fmt(receivedTotal)}</span></div>` : ''}
-        <div class="pay-row"><span>End of Day Total</span><span>${fmt(endOfDayTotal)}</span></div>
+        <div class="pay-row"><span>Reported Revenue</span><span>${fmt(endOfDayTotal)}</span></div>
       </div>
 
       <!-- Wash Summary -->
@@ -216,12 +221,10 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
           <div class="stat">
             <div class="stat-label">Wash Tokens</div>
             <div class="stat-value">${report.washerTokensUsed || 0}</div>
-            <div class="stat-sub">GHS ${washerTokenRevenue.toFixed(2)}</div>
           </div>
           <div class="stat">
             <div class="stat-label">Dry Tokens</div>
             <div class="stat-value">${report.dryerTokensUsed || 0}</div>
-            <div class="stat-sub">GHS ${dryerTokenRevenue.toFixed(2)}</div>
           </div>
           <div class="stat">
             <div class="stat-label">Soap Used</div>
@@ -230,29 +233,15 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
         </div>
       </div>
 
-      ${outstandingOrders.length > 0 ? `
+      ${report.outstandingOrderCount > 0 ? `
       <div class="section">
-        <h2>Unpaid Orders � Total: ${fmt(outstandingTotal)}</h2>
-        <table>
-          <thead><tr><th>Order ID</th><th>Customer</th><th>Service</th><th style="text-align:right">Amount</th></tr></thead>
-          <tbody>${outstandingRows}</tbody>
-          <tfoot><tr><td colspan="3">Total</td><td style="text-align:right">${fmt(outstandingTotal)}</td></tr></tfoot>
-        </table>
-      </div>` : ''}
-
-      ${receivedOrders.length > 0 ? `
-      <div class="section">
-        <h2>Outstanding Payment Received � Total: ${fmt(receivedTotal)}</h2>
-        <table>
-          <thead><tr><th>Method</th><th style="text-align:right">Amount</th><th>Order Date</th></tr></thead>
-          <tbody>${receivedRows}</tbody>
-          <tfoot><tr><td>Total</td><td style="text-align:right">${fmt(receivedTotal)}</td><td></td></tr></tfoot>
-        </table>
+        <h2>Outstanding Orders</h2>
+        <p>${report.outstandingOrderCount} order(s) · ${fmt(outstandingTotal)} outstanding</p>
       </div>` : ''}
 
       ${voucherBreakdown.length > 0 ? `
       <div class="section">
-        <h2>Discounts & Vouchers � Total: ${fmt(totalVoucherDiscount)}</h2>
+        <h2>Discounts & Vouchers - Total: ${fmt(totalVoucherDiscount)}</h2>
         <table>
           <thead><tr><th>Voucher</th><th>Code</th><th>Uses</th><th style="text-align:right">Total Discount</th></tr></thead>
           <tbody>${voucherRows}</tbody>
@@ -300,7 +289,7 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
             <span className="text-foreground font-medium">{report.branchName}</span>
           </div>
           <h1 className="text-xl sm:text-2xl font-bold text-foreground">
-            {report.branchName} - {format(new Date(report.date), 'd MMM yyyy')}
+            {report.branchName} - {format(new Date(report.reportDate), 'd MMM yyyy')}
           </h1>
           <div className="flex flex-wrap items-center gap-2 mt-1.5">
             <Badge className={`text-xs ${
@@ -311,7 +300,7 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
               Status: {statusText}
             </Badge>
             <span className="text-xs text-muted-foreground">
-              Last updated: {format(new Date(report._creationTime), 'h:mm a')}
+              Last updated: {format(new Date(report.createdAt), 'h:mm a')}
             </span>
           </div>
         </div>
@@ -322,17 +311,10 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
 
       {/* Big total � includes recovered outstanding */}
       <div className="text-center py-4">
-        <p className="text-lg text-muted-foreground font-medium">End Of Day Total</p>
+        <p className="text-lg text-muted-foreground font-medium">Reported Revenue</p>
         <p className="text-5xl sm:text-6xl font-black text-foreground tracking-tight mt-1">
           GHS {endOfDayTotal.toFixed(2)}
         </p>
-        {receivedTotal > 0 && (
-          <p className="text-xs text-muted-foreground mt-2">
-            Day payments <span className="font-semibold text-foreground">{fmt(dayRevenue)}</span>
-            {' '}+{' '}outstanding recovered{' '}
-            <span className="font-semibold text-green-600">{fmt(receivedTotal)}</span>
-          </p>
-        )}
       </div>
 
       {/* 4-col card row */}
@@ -341,15 +323,15 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
         {/* Wash Summary � uses liveData token revenue for correct per-service pricing */}
         <div className="bg-card border border-border rounded-xl p-4">
           <div className="flex items-center justify-between mb-3">
-            <h2 className="font-semibold text-sm text-foreground">Wash Summary</h2>
+            <h2 className="font-semibold text-sm text-foreground">Token Summary</h2>
             <Lock className="w-4 h-4 text-muted-foreground" />
           </div>
-          <p className="text-xs text-muted-foreground mb-0.5">Token Value</p>
+          <p className="text-xs text-muted-foreground mb-0.5">Total Tokens Used</p>
           <p className="text-2xl font-bold text-foreground mb-0.5">
             {/* -- FIX: use liveData revenue (exact per-service price per order)
                 instead of tokens � fallback wash_only price.
                 This means "Big Wash" at GHS 50 shows GHS 50, not GHS 35. -- */}
-            {liveData ? fmt(totalTokenRevenue) : fmt((report.washerTokensUsed || 0) * (report.washerPrice || 25) + (report.dryerTokensUsed || 0) * (report.dryerPrice || 25))}
+            {report.washerTokensUsed + report.dryerTokensUsed}
           </p>
           <div className="w-full h-1 bg-blue-500 rounded-full mb-3" />
           <div className="grid grid-cols-2 gap-2">
@@ -357,16 +339,10 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
               <p className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">Wash Tokens</p>
               <p className="text-xl font-bold text-foreground">{report.washerTokensUsed || 0}</p>
               {/* Per-machine revenue from liveData, fallback to old formula */}
-              <p className="text-xs text-muted-foreground">
-                {liveData ? fmt(washerTokenRevenue) : fmt((report.washerTokensUsed || 0) * (report.washerPrice || 25))}
-              </p>
             </div>
             <div>
               <p className="text-[10px] uppercase tracking-wider text-muted-foreground font-medium">Dry Tokens</p>
               <p className="text-xl font-bold text-foreground">{report.dryerTokensUsed || 0}</p>
-              <p className="text-xs text-muted-foreground">
-                {liveData ? fmt(dryerTokenRevenue) : fmt((report.dryerTokensUsed || 0) * (report.dryerPrice || 25))}
-              </p>
             </div>
           </div>
         </div>
@@ -382,7 +358,7 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
                 <div key={i} className="flex items-center justify-between text-sm">
                   <span className="text-muted-foreground truncate max-w-[120px]">{v.name}</span>
                   <span className="font-semibold text-foreground">
-                    {v.discountType === 'loyalty' ? `${v.totalDiscount} pts` : fmt(v.totalDiscount)}
+                    {fmt(v.totalDiscount)}
                   </span>
                 </div>
               ))}
@@ -397,7 +373,7 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
         {/* Payment Breakdown � day's orders only, no outstanding */}
         <div className="bg-card border border-border rounded-xl p-4">
           <h2 className="font-semibold text-sm text-foreground mb-1">Payment Breakdown</h2>
-          <p className="text-[10px] text-muted-foreground mb-3 uppercase tracking-wide">Today's orders only</p>
+          <p className="text-[10px] text-muted-foreground mb-3 uppercase tracking-wide">From the submitted daily report</p>
           <div className="space-y-2.5">
             {[
               { label: 'Mobile Money', value: mobileAmount, icon: Smartphone, color: 'text-blue-500' },
@@ -419,97 +395,12 @@ const AdminReportDetail = ({ reportId, onBack }: ReportDetailProps) => {
           </div>
         </div>
 
-        {/* Outstanding Payment Received */}
         <div className="bg-card border border-border rounded-xl p-4">
-          <h2 className="font-semibold text-sm text-foreground mb-3">Outstanding Recovered</h2>
-          {receivedOrders.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No outstanding payments received</p>
-          ) : (
-            <>
-              <div className="space-y-1 mb-2">
-                <div className="grid grid-cols-3 gap-1 text-[10px] uppercase tracking-wider text-muted-foreground font-semibold pb-1 border-b border-border">
-                  <span>Method</span>
-                  <span className="text-right">Amount</span>
-                  <span className="text-right">Order Date</span>
-                </div>
-                {receivedOrders.map((o: any, i: number) => (
-                  <div key={i} className="grid grid-cols-3 gap-1 text-xs py-1 border-b border-border/50 last:border-0">
-                    <div className="flex items-center gap-1">
-                      <Smartphone className="w-3 h-3 text-blue-500 flex-shrink-0" />
-                      <span className="text-muted-foreground truncate">{methodLabel(o.paymentMethod)}</span>
-                    </div>
-                    <span className="text-right font-semibold text-foreground">{fmt(o.amount)}</span>
-                    <span className="text-right text-muted-foreground">{format(new Date(o.orderDate), 'MMM d')}</span>
-                  </div>
-                ))}
-              </div>
-              <div className="flex justify-between items-center pt-1 border-t border-border">
-                <span className="text-sm font-semibold text-foreground">Total</span>
-                <span className="text-sm font-bold text-green-600">{fmt(receivedTotal)}</span>
-              </div>
-            </>
-          )}
+          <h2 className="font-semibold text-sm text-foreground mb-3">Outstanding Orders</h2>
+          <p className="text-2xl font-bold text-foreground">{report.outstandingOrderCount}</p>
+          <p className="text-sm text-muted-foreground mt-1">{fmt(outstandingTotal)} outstanding</p>
         </div>
       </div>
-
-      {/* Unpaid Orders */}
-      {outstandingOrders.length > 0 && (
-        <div className="bg-card border border-border rounded-xl p-4">
-          <h2 className="font-semibold text-sm text-foreground mb-4">Unpaid Orders</h2>
-          <div className="sm:hidden space-y-2">
-            {outstandingOrders.map((o: any, i: number) => (
-              <div key={i} className="p-3 bg-orange-50 dark:bg-orange-950/20 border border-orange-200 dark:border-orange-800 rounded-lg">
-                <div className="flex justify-between items-start">
-                  <div>
-                    <p className="text-sm font-semibold text-foreground">{o.customerName}</p>
-                    <p className="text-xs text-muted-foreground">{o.customerPhone}</p>
-                  </div>
-                  <span className="text-sm font-bold text-foreground">{fmt(o.finalPrice)}</span>
-                </div>
-                <div className="flex items-center justify-between mt-1">
-                  <span className="text-xs text-muted-foreground">{o.orderNumber}</span>
-                  <span className="text-xs text-muted-foreground">{serviceLabel(o.serviceType)}</span>
-                </div>
-              </div>
-            ))}
-            <div className="flex justify-between pt-1 font-semibold text-sm">
-              <span>Total</span>
-              <span>{fmt(outstandingTotal)}</span>
-            </div>
-          </div>
-          <div className="hidden sm:block overflow-x-auto">
-            <table className="w-full">
-              <thead>
-                <tr className="border-b border-border">
-                  {['Order ID', 'Customer', 'Service', 'Amount'].map(h => (
-                    <th key={h} className="text-left text-[11px] uppercase tracking-wider text-muted-foreground font-semibold py-2 pr-4">{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {outstandingOrders.map((o: any, i: number) => (
-                  <tr key={i} className="border-b border-border last:border-0">
-                    <td className="py-3 pr-4 text-sm font-mono text-muted-foreground">{o.orderNumber}</td>
-                    <td className="py-3 pr-4">
-                      <p className="text-sm font-semibold text-foreground">{o.customerName}</p>
-                      <p className="text-xs text-muted-foreground">{o.customerPhone}</p>
-                    </td>
-                    <td className="py-3 pr-4 text-sm text-muted-foreground">{serviceLabel(o.serviceType)}</td>
-                    <td className="py-3 text-sm font-semibold text-foreground">{fmt(o.finalPrice)}</td>
-                  </tr>
-                ))}
-              </tbody>
-              <tfoot>
-                <tr className="border-t-2 border-border">
-                  <td colSpan={2} />
-                  <td className="py-2.5 pr-4 text-xs font-semibold text-muted-foreground uppercase">Total</td>
-                  <td className="py-2.5 text-sm font-bold text-foreground">{fmt(outstandingTotal)}</td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-        </div>
-      )}
 
       {/* Entries */}
       <div className="bg-card border border-border rounded-xl p-4">

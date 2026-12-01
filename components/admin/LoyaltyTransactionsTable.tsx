@@ -1,6 +1,6 @@
 "use client"
 
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { LoyaltyTransaction } from "./loyalty-types"
 import {
   Table,
   TableBody,
@@ -14,26 +14,10 @@ import { Loader2, History } from "lucide-react"
 import { Card, CardContent } from "@/components/ui/card"
 
 interface LoyaltyTransactionsTableProps {
-  transactions: (Doc<"loyaltyTransactions"> & {
-    customer?: {
-      _id: string
-      name?: string
-      phoneNumber?: string
-      email?: string
-    } | null
-    order?: {
-      _id: string
-      orderNumber?: string
-    } | null
-    adjustedBy?: {
-      _id: string
-      name?: string
-      email?: string
-    } | null
-  })[]
+  transactions: LoyaltyTransaction[]
   isLoading?: boolean
   showAdjuster?: boolean
-  onViewDetails: (transaction: Doc<"loyaltyTransactions">) => void
+  onViewDetails: (transaction: LoyaltyTransaction) => void
 }
 
 export const LoyaltyTransactionsTable = ({

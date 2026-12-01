@@ -1,6 +1,6 @@
 "use client"
 
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { LoyaltyCustomerPoints } from "./loyalty-types"
 import {
   TableCell,
   TableRow,
@@ -12,15 +12,8 @@ import { format } from "date-fns"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 
 interface LoyaltyPointsTableRowProps {
-  loyaltyPoints: Doc<"loyaltyPoints"> & {
-    customer?: {
-      _id: string
-      name?: string
-      phoneNumber?: string
-      email?: string
-    } | null
-  }
-  onAdjustPoints: (loyaltyPoints: Doc<"loyaltyPoints"> & { customer?: { _id: string; name?: string; phoneNumber?: string; email?: string } | null }) => void
+  loyaltyPoints: LoyaltyCustomerPoints
+  onAdjustPoints: (loyaltyPoints: LoyaltyCustomerPoints) => void
   onViewTransactions: (customerId: string) => void
 }
 

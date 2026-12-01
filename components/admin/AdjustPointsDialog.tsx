@@ -1,7 +1,9 @@
 "use client"
 
 import { useState } from "react"
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import { useAuth } from "@clerk/nextjs"
+import { fetchApi } from "@/lib/api-client"
+import type { LoyaltyCustomerPoints } from "./loyalty-types"
 import {
   Dialog,
   DialogContent,
@@ -15,33 +17,25 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { Loader2, Plus, Minus } from "lucide-react"
-import { useMutation } from "convex/react"
-import { api } from "@liderlabs/washlab-backend/api"
 import { toast } from "sonner"
 
 interface AdjustPointsDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  loyaltyPoints: Doc<"loyaltyPoints"> & {
-    customer?: {
-      _id: string
-      name?: string
-      phoneNumber?: string
-      email?: string
-    } | null
-  }
+  loyaltyPoints: LoyaltyCustomerPoints
+  onAdjusted: () => void
 }
 
 export const AdjustPointsDialog = ({
   open,
   onOpenChange,
   loyaltyPoints,
+  onAdjusted,
 }: AdjustPointsDialogProps) => {
+  const { getToken } = useAuth()
   const [points, setPoints] = useState<string>("")
   const [description, setDescription] = useState("")
   const [isSubmitting, setIsSubmitting] = useState(false)
-
-  const adjustPoints = useMutation(api.loyalty.adjustPoints)
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -59,15 +53,22 @@ export const AdjustPointsDialog = ({
 
     setIsSubmitting(true)
     try {
-      await adjustPoints({
-        customerId: loyaltyPoints.customerId as any,
-        points: pointsValue,
-        description: description.trim(),
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi("/v1/admin/loyalty/adjust", {
+        method: "POST",
+        token,
+        body: {
+          customerId: loyaltyPoints.customerId,
+          pointsDelta: pointsValue,
+          reason: description.trim(),
+        },
       })
 
       toast.success(
         `Successfully ${pointsValue > 0 ? "added" : "deducted"} ${Math.abs(pointsValue)} point${Math.abs(pointsValue) === 1 ? "" : "s"}`
       )
+      onAdjusted()
       onOpenChange(false)
       setPoints("")
       setDescription("")

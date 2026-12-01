@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { LoyaltyCustomerPoints } from "./loyalty-types"
 import {
   Table,
   TableBody,
@@ -17,16 +17,9 @@ import { Card, CardContent } from "@/components/ui/card"
 type SortDirection = "asc" | "desc" | null
 
 interface LoyaltyPointsTableProps {
-  loyaltyPoints: (Doc<"loyaltyPoints"> & {
-    customer?: {
-      _id: string
-      name?: string
-      phoneNumber?: string
-      email?: string
-    } | null
-  })[]
+  loyaltyPoints: LoyaltyCustomerPoints[]
   isLoading?: boolean
-  onAdjustPoints: (loyaltyPoints: Doc<"loyaltyPoints"> & { customer?: { _id: string; name?: string; phoneNumber?: string; email?: string } | null }) => void
+  onAdjustPoints: (loyaltyPoints: LoyaltyCustomerPoints) => void
   onViewTransactions: (customerId: string) => void
 }
 

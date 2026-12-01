@@ -1,6 +1,6 @@
 "use client"
 
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { AdminOrderView } from "@/lib/admin-api-types"
 import { Separator } from "@/components/ui/separator"
 import { Badge } from "@/components/ui/badge"
 import { OrderStatusBadge } from "./OrderStatusBadge"
@@ -15,7 +15,7 @@ import {
 import { format } from "date-fns"
 
 interface OrderSummaryProps {
-  order: Doc<"orders">
+  order: AdminOrderView
   customer?: {
     name: string
     phoneNumber: string

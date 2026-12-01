@@ -1,9 +1,9 @@
 "use client"
 
-import { useState } from "react"
-import { usePaginatedQuery, useMutation, useQuery } from "convex/react"
+import { useEffect, useState } from "react"
+import { useAuth } from "@clerk/nextjs"
+import { fetchApi } from "@/lib/api-client"
 import { useDebounce } from "use-debounce"
-import { api } from "@liderlabs/washlab-backend/api"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -59,22 +59,40 @@ import {
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { toast } from "sonner"
-import { Doc, Id } from "@liderlabs/washlab-backend/dataModel"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 
 const NOTIFICATIONS_LIMIT = 50
+type NotificationRow = {
+  id: string
+  _id: string
+  recipientType: string
+  recipientId: string | null
+  title: string
+  message: string
+  type: string
+  priority: string
+  entityType: string | null
+  entityId: string | null
+  isRead: boolean
+  readAt: string | null
+  createdAt: string
+}
 
 const AdminNotifications = () => {
+  const { getToken } = useAuth()
   const [searchQuery, setSearchQuery] = useState("")
   const [debouncedSearchQuery] = useDebounce(searchQuery, 500)
   const [recipientTypeFilter, setRecipientTypeFilter] = useState<string>("all")
   const [typeFilter, setTypeFilter] = useState<string>("all")
   const [readFilter, setReadFilter] = useState<string>("all")
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
-  const [selectedNotification, setSelectedNotification] =
-    useState<Doc<"notifications"> | null>(null)
+  const [selectedNotification, setSelectedNotification] = useState<NotificationRow | null>(null)
   const [detailsDialogOpen, setDetailsDialogOpen] = useState(false)
+  const [notifications, setNotifications] = useState<NotificationRow[]>([])
+  const [offset, setOffset] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
 
   // Form state for creating notification
   const [formData, setFormData] = useState({
@@ -91,53 +109,34 @@ const AdminNotifications = () => {
       | "payment"
       | "system",
     priority: "normal" as "low" | "normal" | "high" | "urgent",
-    actionUrl: "",
-    actionLabel: "",
     entityType: "",
     entityId: "",
   })
 
-  // Get notifications with pagination and filters
-  const {
-    results: notificationsPages,
-    status: paginationStatus,
-    loadMore,
-  } = usePaginatedQuery(
-    api.notifications.getAllNotifications,
-    {
-      recipientType:
-        recipientTypeFilter !== "all"
-          ? (recipientTypeFilter as "customer" | "attendant" | "admin" | "station" | "all")
-          : undefined,
-      type:
-        typeFilter !== "all"
-          ? (typeFilter as
-              | "info"
-              | "success"
-              | "warning"
-              | "error"
-              | "order"
-              | "payment"
-              | "system")
-          : undefined,
-      // isRead filtered client-side to handle broadcast notifications
-    },
-    { initialNumItems: NOTIFICATIONS_LIMIT }
-  )
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      setLoadingMore(true)
+      try {
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        const params = new URLSearchParams({ limit: String(NOTIFICATIONS_LIMIT), offset: String(offset) })
+        if (recipientTypeFilter !== "all") params.set("recipientType", recipientTypeFilter)
+        const rows = await fetchApi<NotificationRow[]>(`/v1/admin/notifications?${params}`, { token })
+        if (!active) return
+        setNotifications((current) => offset === 0 ? rows : [...current, ...rows])
+        setHasMore(rows.length === NOTIFICATIONS_LIMIT)
+      } catch (error) {
+        if (active) toast.error(error instanceof Error ? error.message : "Failed to load notifications")
+      } finally {
+        if (active) setLoadingMore(false)
+      }
+    }
+    void load()
+    return () => { active = false }
+  }, [getToken, offset, recipientTypeFilter])
 
-  // Get unread count
-  const unreadCount = useQuery(api.notifications.getUnreadCount)
-
-  // Mutations
-  const createNotification = useMutation(api.notifications.createNotification)
-  const markAsRead = useMutation(api.notifications.markAsRead)
-  const markAllAsRead = useMutation(api.notifications.markAllAsRead)
-  const deleteNotification = useMutation(
-    api.notifications.adminDeleteNotification
-  )
-
-  // Flatten all pages into a single array
-  const notifications = notificationsPages?.flat() || []
+  const unreadCount = notifications.filter((notification) => !notification.isRead).length
 
   // Filter by search query (client-side)
   const filteredNotifications = notifications.filter((notification) => {
@@ -148,11 +147,11 @@ const AdminNotifications = () => {
       notification.message?.toLowerCase().includes(search) ||
       notification.recipientId?.toLowerCase().includes(search)
     )
-  })
+    })
+    .filter((notification) => typeFilter === "all" || notification.type === typeFilter)
+    .filter((notification) => readFilter === "all" || notification.isRead === (readFilter === "read"))
 
   // Check if there are more items to load
-  const hasMore = paginationStatus === "CanLoadMore"
-
   const handleCreateNotification = async () => {
     try {
       if (!formData.title || !formData.message) {
@@ -160,7 +159,12 @@ const AdminNotifications = () => {
         return
       }
 
-      await createNotification({
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi("/v1/admin/notifications", {
+        method: "POST",
+        token,
+        body: {
         recipientId:
           formData.recipientType === "all" ? undefined : formData.recipientId,
         recipientType: formData.recipientType,
@@ -168,14 +172,15 @@ const AdminNotifications = () => {
         message: formData.message,
         type: formData.type,
         priority: formData.priority,
-        actionUrl: formData.actionUrl || undefined,
-        actionLabel: formData.actionLabel || undefined,
         entityType: formData.entityType || undefined,
         entityId: formData.entityId || undefined,
+        },
       })
 
       toast.success("Notification created successfully")
       setCreateDialogOpen(false)
+      setOffset(0)
+      setNotifications([])
       setFormData({
         recipientId: "",
         recipientType: "all",
@@ -183,8 +188,6 @@ const AdminNotifications = () => {
         message: "",
         type: "info",
         priority: "normal",
-        actionUrl: "",
-        actionLabel: "",
         entityType: "",
         entityId: "",
       })
@@ -194,47 +197,59 @@ const AdminNotifications = () => {
     }
   }
 
-  const handleMarkAsRead = async (notificationId: Id<"notifications">) => {
+  const handleMarkAsRead = async (notificationId: string) => {
     try {
-      await markAsRead({ notificationId })
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi(`/v1/admin/notifications/${notificationId}/read`, { method: "PATCH", token })
+      setNotifications((current) => current.map((item) =>
+        item._id === notificationId ? { ...item, isRead: true, readAt: new Date().toISOString() } : item
+      ))
       toast.success("Notification marked as read")
     } catch (error) {
-      toast.error("Failed to mark notification as read")
-      console.error(error)
+      toast.error(error instanceof Error ? error.message : "Failed to mark notification as read")
     }
   }
 
   const handleMarkAllAsRead = async () => {
     try {
-      await markAllAsRead({})
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi("/v1/admin/notifications/mark-all-read", { method: "POST", token })
+      setNotifications((current) => current.map((item) => ({ ...item, isRead: true, readAt: new Date().toISOString() })))
       toast.success("All notifications marked as read")
     } catch (error) {
-      toast.error("Failed to mark all as read")
-      console.error(error)
+      toast.error(error instanceof Error ? error.message : "Failed to mark all as read")
     }
   }
 
-  const handleDelete = async (notificationId: Id<"notifications">) => {
+  const handleDelete = async (notificationId: string) => {
     try {
-      await deleteNotification({ notificationId })
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi(`/v1/admin/notifications/${notificationId}`, { method: "DELETE", token })
+      setNotifications((current) => current.filter((item) => item._id !== notificationId))
       toast.success("Notification deleted")
     } catch (error) {
-      toast.error("Failed to delete notification")
-      console.error(error)
+      toast.error(error instanceof Error ? error.message : "Failed to delete notification")
     }
   }
 
-  const handleViewDetails = async (notification: Doc<"notifications">) => {
+  const handleViewDetails = async (notification: NotificationRow) => {
     setSelectedNotification(notification)
     setDetailsDialogOpen(true)
 
     // Mark as read if unread
     if (!notification.isRead) {
       try {
-        await markAsRead({ notificationId: notification._id })
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        await fetchApi(`/v1/admin/notifications/${notification._id}/read`, { method: "PATCH", token })
+        setNotifications((current) => current.map((item) =>
+          item._id === notification._id ? { ...item, isRead: true, readAt: new Date().toISOString() } : item
+        ))
       } catch (error) {
-        // Silently fail - don't show error toast for auto-marking
-        console.error("Failed to mark notification as read:", error)
+        toast.error(error instanceof Error ? error.message : "Failed to mark notification as read")
       }
     }
   }
@@ -349,7 +364,11 @@ const AdminNotifications = () => {
               <label className='text-sm font-medium'>Recipient Type</label>
               <Select
                 value={recipientTypeFilter}
-                onValueChange={setRecipientTypeFilter}
+                onValueChange={(value) => {
+                  setRecipientTypeFilter(value)
+                  setOffset(0)
+                  setNotifications([])
+                }}
               >
                 <SelectTrigger>
                   <SelectValue placeholder='All recipients' />
@@ -547,9 +566,10 @@ const AdminNotifications = () => {
               {hasMore && (
                 <div className='flex justify-center mt-4'>
                   <Button
-                    onClick={() => loadMore(50)}
+                    onClick={() => setOffset((current) => current + NOTIFICATIONS_LIMIT)}
                     variant='outline'
                     className='gap-2'
+                    disabled={loadingMore}
                   >
                     <RefreshCw className='h-4 w-4' />
                     Load More
@@ -697,28 +717,6 @@ const AdminNotifications = () => {
                 </div>
               </div>
 
-              <div className='space-y-2'>
-                <Label>Action URL (optional)</Label>
-                <Input
-                  placeholder='/dashboard/orders/123'
-                  value={formData.actionUrl}
-                  onChange={(e) =>
-                    setFormData({ ...formData, actionUrl: e.target.value })
-                  }
-                />
-              </div>
-
-              <div className='space-y-2'>
-                <Label>Action Label (optional)</Label>
-                <Input
-                  placeholder='View Order'
-                  value={formData.actionLabel}
-                  onChange={(e) =>
-                    setFormData({ ...formData, actionLabel: e.target.value })
-                  }
-                />
-              </div>
-
               <div className='grid grid-cols-2 gap-4'>
                 <div className='space-y-2'>
                   <Label>Entity Type (optional)</Label>
@@ -843,22 +841,6 @@ const AdminNotifications = () => {
                   </>
                 )}
 
-                {selectedNotification.actionUrl && (
-                  <>
-                    <Separator />
-                    <div className='space-y-2'>
-                      <h4 className='font-semibold text-sm'>Action</h4>
-                      <div className='flex items-center gap-2'>
-                        <span className='text-sm'>
-                          {selectedNotification.actionLabel || "View"}
-                        </span>
-                        <span className='text-xs text-muted-foreground font-mono'>
-                          {selectedNotification.actionUrl}
-                        </span>
-                      </div>
-                    </div>
-                  </>
-                )}
 
                 {selectedNotification.entityType && (
                   <>

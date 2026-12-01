@@ -1,8 +1,8 @@
 "use client"
-import { useState } from "react";
-import { useQuery, useMutation } from "convex/react";
-import { api } from "@liderlabs/washlab-backend/api";
-import { Id } from "@liderlabs/washlab-backend/dataModel";
+import { useEffect, useState } from "react";
+import { useAuth } from "@clerk/nextjs";
+import { fetchApi } from "@/lib/api-client";
+import { toast } from "sonner";
 
 const PlusIcon = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -81,12 +81,12 @@ function getDurationLabel(createdAt: number, expiresAt: number): string {
 // ── Add Modal ────────────────────────────────────────────────────────────────
 
 interface AddModalProps {
-  branches: Array<{ _id: Id<"branches">; name: string }>;
+  branches: Array<{ _id: string; name: string }>;
   onClose: () => void;
   onSave: (data: {
     title: string;
     body: string;
-    branchId: Id<"branches"> | null;
+    branchId: string | null;
     priority: Priority;
     expiresAt: number;
   }) => Promise<void>;
@@ -131,7 +131,7 @@ function AddHeadlineModal({ branches, onClose, onSave }: AddModalProps) {
       await onSave({
         title: title.trim(),
         body: body.trim(),
-        branchId: branchId === "all" ? null : (branchId as Id<"branches">),
+        branchId: branchId === "all" ? null : branchId,
         priority,
         expiresAt,
       });
@@ -261,13 +261,16 @@ function AddHeadlineModal({ branches, onClose, onSave }: AddModalProps) {
 
 // ── Headline Card ─────────────────────────────────────────────────────────────
 
-function HeadlineCard({ headline, branchName, onDelete }: { headline: any; branchName: string; onDelete: (id: Id<"headlines">) => void }) {
+function HeadlineCard({ headline, branchName, onDelete }: { headline: any; branchName: string; onDelete: (id: string) => void }) {
   const [clickCount, setClickCount] = useState(0);
   const [clickTimer, setClickTimer] = useState<ReturnType<typeof setTimeout> | null>(null);
 
-  const cfg         = PRIORITY_CONFIG[headline.priority as Priority];
-  const durationStr = getDurationLabel(headline.createdAt, headline.expiresAt);
-  const endStr      = formatDateTime(headline.expiresAt);
+  const priority: Priority = headline.priority === "notice" ? "warning" : headline.priority;
+  const cfg         = PRIORITY_CONFIG[priority];
+  const createdAt = new Date(headline.createdAt).getTime();
+  const expiresAt = headline.expiresAt ? new Date(headline.expiresAt).getTime() : Date.now();
+  const durationStr = getDurationLabel(createdAt, expiresAt);
+  const endStr      = formatDateTime(expiresAt);
   const showDelete  = clickCount >= 3;
 
   function handleClick() {
@@ -317,7 +320,7 @@ function HeadlineCard({ headline, branchName, onDelete }: { headline: any; branc
         <h3 className="text-sm font-semibold text-foreground mb-1 leading-snug">{headline.title}</h3>
         {headline.body && <p className="text-xs text-muted-foreground mb-2 leading-relaxed">{headline.body}</p>}
         <p className="text-[11px] text-muted-foreground">
-          <strong className="text-foreground">Posted {formatDate(headline.createdAt)}</strong>
+          <strong className="text-foreground">Posted {formatDate(createdAt)}</strong>
           {" · "}
           <strong className="text-foreground">{durationStr}</strong>
           {" · Ends "}
@@ -331,24 +334,46 @@ function HeadlineCard({ headline, branchName, onDelete }: { headline: any; branc
 // ── Main Page ─────────────────────────────────────────────────────────────────
 
 export default function AdminHeadlines() {
+  const { getToken } = useAuth();
   const [showModal, setShowModal] = useState(false);
+  const [branches, setBranches] = useState<Array<{ _id: string; name: string }>>([]);
+  const [headlines, setHeadlines] = useState<any[]>([]);
 
-  const branches       = useQuery(api.branches.getActive) ?? [];
-  const headlines      = useQuery(api.headlines.getAll) ?? [];
-  const createHeadline = useMutation(api.headlines.create);
-  const deleteHeadline = useMutation(api.headlines.remove);
+  const loadData = async () => {
+    const token = await getToken();
+    if (!token) throw new Error("Unable to get an authentication token");
+    const [branchRows, headlineRows] = await Promise.all([
+      fetchApi<Array<{ _id: string; name: string }>>("/v1/admin/branches/active?limit=200", { token }),
+      fetchApi<any[]>("/v1/admin/headlines?limit=200", { token }),
+    ]);
+    setBranches(branchRows);
+    setHeadlines(headlineRows);
+  };
+
+  useEffect(() => {
+    void loadData().catch((error: unknown) =>
+      toast.error(error instanceof Error ? error.message : "Failed to load headlines")
+    );
+  }, [getToken]);
 
   const now    = Date.now();
-  const active = headlines.filter((h: any) => !h.isDeleted && h.expiresAt > now);
+  const active = headlines.filter((h) => !h.expiresAt || new Date(h.expiresAt).getTime() > now);
 
-  function getBranchName(branchId?: Id<"branches">) {
+  function getBranchName(branchId?: string | null) {
     if (!branchId) return "All Branches";
     return branches.find((b: any) => b._id === branchId)?.name ?? "Unknown";
   }
 
-  async function handleDelete(id: Id<"headlines">) {
+  async function handleDelete(id: string) {
     if (!window.confirm("Delete this headline?")) return;
-    await deleteHeadline({ headlineId: id });
+    try {
+      const token = await getToken();
+      if (!token) throw new Error("Unable to get an authentication token");
+      await fetchApi(`/v1/admin/headlines/${id}`, { method: "DELETE", token });
+      setHeadlines((current) => current.filter((headline) => headline._id !== id));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to delete headline");
+    }
   }
 
   return (
@@ -394,7 +419,21 @@ export default function AdminHeadlines() {
         <AddHeadlineModal
           branches={branches}
           onClose={() => setShowModal(false)}
-          onSave={async (data) => { await createHeadline(data); }}
+          onSave={async (data) => {
+            const token = await getToken();
+            if (!token) throw new Error("Unable to get an authentication token");
+            await fetchApi("/v1/admin/headlines", {
+              method: "POST",
+              token,
+              body: {
+                ...data,
+                branchId: data.branchId ?? undefined,
+                priority: data.priority === "warning" ? "notice" : data.priority,
+                expiresAt: new Date(data.expiresAt).toISOString(),
+              },
+            });
+            await loadData();
+          }}
         />
       )}
     </div>

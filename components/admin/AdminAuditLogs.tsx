@@ -1,9 +1,10 @@
 "use client"
 
-import { useState } from "react"
-import { usePaginatedQuery } from "convex/react"
+import { useEffect, useState } from "react"
+import { useAuth } from "@clerk/nextjs"
+import { fetchApi } from "@/lib/api-client"
+import { toast } from "sonner"
 import { useDebounce } from "use-debounce"
-import { api } from "@liderlabs/washlab-backend/api"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -30,7 +31,6 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { format } from "date-fns"
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
 import {
   FileText,
   Search,
@@ -54,14 +54,39 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 
 const AUDIT_LOG_LIMIT = 50
+type AuditLog = {
+  id: string
+  _id: string
+  action: string
+  entityType: string
+  entityId: string
+  performedByUserId: string
+  performedByRole: string
+  changes: unknown
+  createdAt: string
+  actorId: string
+  actorType: string
+  actorRole: string
+  timestamp: number
+  details: string
+  branchId?: string
+  deviceId?: string
+  oldValue?: string
+  newValue?: string
+}
 
 const AdminAuditLogs = () => {
+  const { getToken } = useAuth()
   const [searchQuery, setSearchQuery] = useState("")
   const [debouncedSearchQuery] = useDebounce(searchQuery, 500)
   const [entityTypeFilter, setEntityTypeFilter] = useState<string>("all")
   const [actorTypeFilter, setActorTypeFilter] = useState<string>("all")
   const [actionFilter, setActionFilter] = useState<string>("all")
-  const [selectedLog, setSelectedLog] = useState<Doc<"auditLogs"> | null>(null)
+  const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
+  const [logs, setLogs] = useState<AuditLog[]>([])
+  const [offset, setOffset] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [detailsDialogOpen, setDetailsDialogOpen] = useState(false)
   const [dateRange, setDateRange] = useState<{
     start: Date | null
@@ -71,47 +96,56 @@ const AdminAuditLogs = () => {
     end: null,
   })
 
-  // Get audit logs with pagination and filters
-  const {
-    results: logsPages,
-    status: paginationStatus,
-    loadMore,
-  } = usePaginatedQuery(
-    api.audit.getAll,
-    {
-      entityType: entityTypeFilter !== "all" ? entityTypeFilter : undefined,
-      actorType:
-        actorTypeFilter !== "all"
-          ? (actorTypeFilter as "customer" | "attendant" | "admin")
-          : undefined,
-      action: actionFilter !== "all" ? actionFilter : undefined,
-      startTimestamp: dateRange.start ? dateRange.start.getTime() : undefined,
-      endTimestamp: dateRange.end
-        ? dateRange.end.getTime() + 86400000 - 1
-        : undefined, // End of day
-    },
-    { initialNumItems: AUDIT_LOG_LIMIT }
-  )
-
-  // Flatten all pages into a single array
-  const logs = logsPages?.flat() || []
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      setLoadingMore(true)
+      try {
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        const params = new URLSearchParams({ limit: String(AUDIT_LOG_LIMIT), offset: String(offset) })
+        if (entityTypeFilter !== "all") params.set("entityType", entityTypeFilter)
+        const rows = await fetchApi<Array<Omit<AuditLog, "actorId" | "actorType" | "actorRole" | "timestamp" | "details">>>(
+          `/v1/admin/audit-logs?${params}`, { token }
+        )
+        if (!active) return
+        const items = rows.map((row): AuditLog => ({
+          ...row,
+          actorId: row.performedByUserId,
+          actorType: row.performedByRole.includes("attendant") ? "attendant" :
+            row.performedByRole === "customer" ? "customer" : "admin",
+          actorRole: row.performedByRole,
+          timestamp: new Date(row.createdAt).getTime(),
+          details: row.changes == null ? "" : JSON.stringify(row.changes),
+          oldValue: row.changes == null ? undefined : JSON.stringify(row.changes),
+        }))
+        setLogs((current) => offset === 0 ? items : [...current, ...items])
+        setHasMore(items.length === AUDIT_LOG_LIMIT)
+      } catch (error) {
+        if (active) toast.error(error instanceof Error ? error.message : "Failed to load audit logs")
+      } finally {
+        if (active) setLoadingMore(false)
+      }
+    }
+    void load()
+    return () => { active = false }
+  }, [getToken, offset, entityTypeFilter])
 
   // Filter by search query (client-side for action/actorId)
   const filteredLogs = logs.filter((log) => {
-    if (!debouncedSearchQuery) return true
     const search = debouncedSearchQuery.toLowerCase()
-    return (
-      log.action?.toLowerCase().includes(search) ||
-      log.actorId?.toLowerCase().includes(search) ||
-      log.entityId?.toLowerCase().includes(search) ||
-      log.entityType?.toLowerCase().includes(search)
-    )
+    const dateMatches = (!dateRange.start || log.timestamp >= dateRange.start.getTime()) &&
+      (!dateRange.end || log.timestamp <= dateRange.end.getTime() + 86400000 - 1)
+    return dateMatches &&
+      (actorTypeFilter === "all" || log.actorType === actorTypeFilter) &&
+      (actionFilter === "all" || log.action.toLowerCase().includes(actionFilter.toLowerCase())) &&
+      (!search || log.action.toLowerCase().includes(search) ||
+        log.actorId.toLowerCase().includes(search) ||
+        log.entityId.toLowerCase().includes(search) ||
+        log.entityType.toLowerCase().includes(search))
   })
 
-  // Check if there are more items to load
-  const hasMore = paginationStatus === "CanLoadMore"
-
-  const handleViewDetails = (log: Doc<"auditLogs">) => {
+  const handleViewDetails = (log: AuditLog) => {
     setSelectedLog(log)
     setDetailsDialogOpen(true)
   }
@@ -203,6 +237,8 @@ const AdminAuditLogs = () => {
     setActorTypeFilter("all")
     setActionFilter("all")
     setDateRange({ start: null, end: null })
+    setOffset(0)
+    setLogs([])
   }
 
   return (
@@ -318,7 +354,11 @@ const AdminAuditLogs = () => {
               <label className='text-sm font-medium'>Entity Type</label>
               <Select
                 value={entityTypeFilter}
-                onValueChange={setEntityTypeFilter}
+                onValueChange={(value) => {
+                  setEntityTypeFilter(value)
+                  setOffset(0)
+                  setLogs([])
+                }}
               >
                 <SelectTrigger>
                   <SelectValue placeholder='All entities' />
@@ -529,8 +569,9 @@ const AdminAuditLogs = () => {
               {hasMore && (
                 <div className='flex justify-center mt-4'>
                   <Button
-                    onClick={() => loadMore(50)}
+                    onClick={() => setOffset((current) => current + AUDIT_LOG_LIMIT)}
                     variant='outline'
+                    disabled={loadingMore}
                     className='gap-2'
                   >
                     <RefreshCw className='h-4 w-4' />

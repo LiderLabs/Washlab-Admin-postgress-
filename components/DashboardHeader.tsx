@@ -6,7 +6,6 @@ import { useRouter } from "next/navigation"
 import { ModeToggle } from "@/components/mode-toggle"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -17,16 +16,12 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { User, Settings, LogOut, Menu, Bell } from "lucide-react"
 import { useMobileMenu } from "@/components/AdminLayout"
-import { useQuery } from "convex/react"
-import { api } from "@liderlabs/washlab-backend/api"
 
 export function DashboardHeader() {
   const { user, isLoaded } = useUser()
   const { signOut } = useClerk()
   const { setOpen } = useMobileMenu()
   const router = useRouter()
-
-  const unreadCount = useQuery(api.notifications.getUnreadCount) ?? 0
 
   if (!isLoaded) {
     return (
@@ -67,14 +62,6 @@ export function DashboardHeader() {
             onClick={() => router.push("/dashboard/notifications")}
           >
             <Bell className='h-5 w-5' />
-            {unreadCount > 0 && (
-              <Badge
-                variant='destructive'
-                className='absolute -top-1 -right-1 h-5 min-w-[20px] flex items-center justify-center p-0 text-[10px] font-semibold'
-              >
-                {unreadCount > 99 ? "99+" : unreadCount}
-              </Badge>
-            )}
           </Button>
 
           <ModeToggle />

@@ -1,9 +1,9 @@
 "use client"
 
-import { useState } from "react"
-import { usePaginatedQuery, useQuery, useConvexAuth } from "convex/react"
-import { api } from "@liderlabs/washlab-backend/api"
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import { useEffect, useState } from "react"
+import { useAuth } from "@clerk/nextjs"
+import { fetchApi } from "@/lib/api-client"
+import type { LoyaltyCustomerPoints, LoyaltyTransaction } from "./loyalty-types"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -20,73 +20,130 @@ import { LoyaltyTransactionsTable } from "./LoyaltyTransactionsTable"
 import { AdjustPointsDialog } from "./AdjustPointsDialog"
 import { TransactionDetailsDialog } from "./TransactionDetailsDialog"
 import { Award, TrendingUp, Users, Gift, Search, Loader2, History } from "lucide-react"
-import { Id } from "@liderlabs/washlab-backend/dataModel"
+import { toast } from "sonner"
 
 type ViewMode = "points" | "transactions"
 
 export default function AdminLoyaltyPoints() {
-  const { isAuthenticated } = useConvexAuth()
+  const { getToken } = useAuth()
   const [viewMode, setViewMode] = useState<ViewMode>("points")
   const [searchQuery, setSearchQuery] = useState("")
   const [transactionTypeFilter, setTransactionTypeFilter] = useState<"all" | "earned" | "redeemed" | "adjusted">("all")
   const [transactionsViewCustomerId, setTransactionsViewCustomerId] = useState<string | null>(null)
-  const [selectedLoyaltyPoints, setSelectedLoyaltyPoints] = useState<
-    (Doc<"loyaltyPoints"> & {
-      customer?: {
-        _id: string
-        name?: string
-        phoneNumber?: string
-        email?: string
-      } | null
-    }) | null
-  >(null)
-  const [selectedTransaction, setSelectedTransaction] = useState<Doc<"loyaltyTransactions"> | null>(null)
+  const [selectedLoyaltyPoints, setSelectedLoyaltyPoints] = useState<LoyaltyCustomerPoints | null>(null)
+  const [selectedTransaction, setSelectedTransaction] = useState<LoyaltyTransaction | null>(null)
+  const [stats, setStats] = useState({ customerCount: 0, totalPointsCirculating: 0, totalPointsEarned: 0, totalPointsRedeemed: 0 })
+  const [allLoyaltyPoints, setAllLoyaltyPoints] = useState<LoyaltyCustomerPoints[]>([])
+  const [allTransactions, setAllTransactions] = useState<LoyaltyTransaction[]>([])
+  const [pointsOffset, setPointsOffset] = useState(0)
+  const [transactionsOffset, setTransactionsOffset] = useState(0)
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [hasMorePoints, setHasMorePoints] = useState(false)
+  const [hasMoreTransactions, setHasMoreTransactions] = useState(false)
+  const [isLoadingPoints, setIsLoadingPoints] = useState(true)
+  const [isLoadingMorePoints, setIsLoadingMorePoints] = useState(false)
+  const [isLoadingTransactions, setIsLoadingTransactions] = useState(false)
+  const [isLoadingMoreTransactions, setIsLoadingMoreTransactions] = useState(false)
 
-  // ── Dedicated stats query — always reads full table, never depends on pagination ──
-  const loyaltyStats = useQuery(
-    (api as any).loyalty.getLoyaltyStats,
-    isAuthenticated ? {} : "skip"
-  )
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        const result = await fetchApi<{
+          totalPointsCirculating: number
+          totalPointsEarned: number
+          totalPointsRedeemed: number
+          customerCount: number
+        }>("/v1/admin/loyalty/stats", { token })
+        if (active) setStats(result)
+      } catch (error) {
+        if (active) toast.error(error instanceof Error ? error.message : "Failed to load loyalty statistics")
+      }
+    }
+    void load()
+    return () => { active = false }
+  }, [getToken, refreshKey])
 
-  // ── Paginated loyalty points (for the table only) ──
-  const {
-    results: loyaltyPointsPages,
-    status: loyaltyPointsStatus,
-    loadMore: loadMorePoints,
-  } = usePaginatedQuery(
-    api.loyalty.getAllLoyaltyPoints as any,
-    isAuthenticated ? { searchQuery: searchQuery || undefined } : "skip",
-    { initialNumItems: 20 }
-  )
-  const allLoyaltyPoints = loyaltyPointsPages?.flat() ?? []
-  const hasMorePoints = loyaltyPointsStatus === "CanLoadMore"
-  const isLoadingMorePoints = loyaltyPointsStatus === "LoadingMore"
-  const isLoadingPoints = loyaltyPointsStatus === "LoadingFirstPage" && allLoyaltyPoints.length === 0
-
-  // ── Paginated transactions (for the table only) ──
-  const {
-    results: transactionsPages,
-    status: transactionsStatus,
-    loadMore: loadMoreTransactions,
-  } = usePaginatedQuery(
-    api.loyalty.getAllTransactions,
-    isAuthenticated
-      ? {
-          customerId: transactionsViewCustomerId ? (transactionsViewCustomerId as Id<"users">) : undefined,
-          type: transactionTypeFilter !== "all" ? transactionTypeFilter : undefined,
+  useEffect(() => {
+    let active = true
+    const controller = new AbortController()
+    const load = async () => {
+      setIsLoadingPoints(pointsOffset === 0)
+      setIsLoadingMorePoints(pointsOffset > 0)
+      try {
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        const params = new URLSearchParams({ limit: "20", offset: String(pointsOffset) })
+        if (searchQuery.trim()) params.set("search", searchQuery.trim())
+        const rows = await fetchApi<Array<Omit<LoyaltyCustomerPoints, "customer"> & {
+          name: string; phoneNumber: string; email: string | null
+        }>>(`/v1/admin/loyalty/customers?${params}`, { token, signal: controller.signal })
+        if (!active) return
+        const items = rows.map((row) => ({
+          ...row,
+          customer: { _id: row.customerId, name: row.name, phoneNumber: row.phoneNumber, email: row.email },
+        }))
+        setAllLoyaltyPoints((current) => pointsOffset === 0 ? items : [...current, ...items])
+        setHasMorePoints(items.length === 20)
+      } catch (error) {
+        if (active && !(error instanceof DOMException && error.name === "AbortError")) {
+          toast.error(error instanceof Error ? error.message : "Failed to load loyalty customers")
         }
-      : "skip",
-    { initialNumItems: 20 }
-  )
-  const allTransactions = transactionsPages?.flat() ?? []
-  const hasMoreTransactions = transactionsStatus === "CanLoadMore"
-  const isLoadingMoreTransactions = transactionsStatus === "LoadingMore"
-  const isLoadingTransactions = transactionsStatus === "LoadingFirstPage" && allTransactions.length === 0
-  const hasAdjustedTransactions = allTransactions.some((t) => t.type === "adjusted")
+      } finally {
+        if (active) {
+          setIsLoadingPoints(false)
+          setIsLoadingMorePoints(false)
+        }
+      }
+    }
+    void load()
+    return () => { active = false; controller.abort() }
+  }, [getToken, searchQuery, pointsOffset, refreshKey])
 
-  const handleAdjustPoints = (loyaltyPoints: Doc<"loyaltyPoints"> & {
-    customer?: { _id: string; name?: string; phoneNumber?: string; email?: string } | null
-  }) => setSelectedLoyaltyPoints(loyaltyPoints)
+  useEffect(() => {
+    let active = true
+    const controller = new AbortController()
+    const load = async () => {
+      setIsLoadingTransactions(transactionsOffset === 0)
+      setIsLoadingMoreTransactions(transactionsOffset > 0)
+      try {
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        const params = new URLSearchParams({ limit: "20", offset: String(transactionsOffset) })
+        if (transactionsViewCustomerId) params.set("customerId", transactionsViewCustomerId)
+        const rows = await fetchApi<LoyaltyTransaction[]>(
+          `/v1/admin/loyalty/transactions?${params}`,
+          { token, signal: controller.signal }
+        )
+        if (!active) return
+        const items = rows.map((row) => ({
+          ...row,
+          orderNumber: row.orderId,
+        }))
+        setAllTransactions((current) => transactionsOffset === 0 ? items : [...current, ...items])
+        setHasMoreTransactions(items.length === 20)
+      } catch (error) {
+        if (active && !(error instanceof DOMException && error.name === "AbortError")) {
+          toast.error(error instanceof Error ? error.message : "Failed to load loyalty transactions")
+        }
+      } finally {
+        if (active) {
+          setIsLoadingTransactions(false)
+          setIsLoadingMoreTransactions(false)
+        }
+      }
+    }
+    void load()
+    return () => { active = false; controller.abort() }
+  }, [getToken, transactionsViewCustomerId, transactionsOffset, refreshKey])
+
+  const filteredTransactions = transactionTypeFilter === "all"
+    ? allTransactions
+    : allTransactions.filter((transaction) => transaction.type === transactionTypeFilter)
+
+  const handleAdjustPoints = (loyaltyPoints: LoyaltyCustomerPoints) => setSelectedLoyaltyPoints(loyaltyPoints)
 
   const handleViewTransactions = (customerId: string) => {
     setTransactionsViewCustomerId(customerId)
@@ -95,16 +152,8 @@ export default function AdminLoyaltyPoints() {
 
   const handleClearCustomerFilter = () => {
     setTransactionsViewCustomerId(null)
-  }
-
-  // Use dedicated stats — accurate regardless of pagination
-  const stats = {
-    totalCustomers: loyaltyStats?.totalCustomers ?? 0,
-    totalPoints: loyaltyStats?.totalPoints ?? 0,
-    totalEarned: loyaltyStats?.totalEarned ?? 0,
-    totalRedeemed: loyaltyStats?.totalRedeemed ?? 0,
-    freeWashesEarned: loyaltyStats?.freeWashesEarned ?? 0,
-    activePoints: loyaltyStats?.activePoints ?? 0,
+    setTransactionsOffset(0)
+    setAllTransactions([])
   }
 
   return (
@@ -126,7 +175,7 @@ export default function AdminLoyaltyPoints() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {loyaltyStats === undefined ? <Loader2 className="w-5 h-5 animate-spin" /> : stats.totalCustomers}
+              {stats.customerCount}
             </div>
             <p className="text-xs text-muted-foreground">With loyalty points</p>
           </CardContent>
@@ -139,37 +188,37 @@ export default function AdminLoyaltyPoints() {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {loyaltyStats === undefined ? <Loader2 className="w-5 h-5 animate-spin" /> : stats.totalPoints}
+              {stats.totalPointsCirculating}
             </div>
             <p className="text-xs text-muted-foreground">
-              {stats.totalEarned} earned, {stats.totalRedeemed} redeemed
+              {stats.totalPointsEarned} earned
             </p>
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Free Washes Earned</CardTitle>
+            <CardTitle className="text-sm font-medium">Points Redeemed</CardTitle>
             <Gift className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {loyaltyStats === undefined ? <Loader2 className="w-5 h-5 animate-spin" /> : stats.freeWashesEarned}
+              {stats.totalPointsRedeemed}
             </div>
-            <p className="text-xs text-muted-foreground">Total rewards earned</p>
+            <p className="text-xs text-muted-foreground">Total points redeemed</p>
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium">Active Points</CardTitle>
+            <CardTitle className="text-sm font-medium">Points earned</CardTitle>
             <TrendingUp className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {loyaltyStats === undefined ? <Loader2 className="w-5 h-5 animate-spin" /> : stats.activePoints}
+              {stats.totalPointsEarned}
             </div>
-            <p className="text-xs text-muted-foreground">Currently available</p>
+            <p className="text-xs text-muted-foreground">Lifetime points earned</p>
           </CardContent>
         </Card>
       </div>
@@ -217,7 +266,10 @@ export default function AdminLoyaltyPoints() {
                     id="search"
                     placeholder="Search by name, phone, or email..."
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(e) => {
+                      setSearchQuery(e.target.value)
+                      setPointsOffset(0)
+                    }}
                     className="pl-10"
                   />
                 </div>
@@ -235,7 +287,7 @@ export default function AdminLoyaltyPoints() {
               <div className="flex justify-center mt-6">
                 <Button
                   variant="outline"
-                  onClick={() => loadMorePoints(20)}
+                  onClick={() => setPointsOffset((offset) => offset + 20)}
                   disabled={isLoadingMorePoints}
                 >
                   {isLoadingMorePoints ? (
@@ -262,7 +314,10 @@ export default function AdminLoyaltyPoints() {
                 <Select
                   value={transactionTypeFilter}
                   onValueChange={(value: "all" | "earned" | "redeemed" | "adjusted") =>
+                  {
                     setTransactionTypeFilter(value)
+                    setTransactionsOffset(0)
+                  }
                   }
                 >
                   <SelectTrigger className="mt-1">
@@ -279,9 +334,9 @@ export default function AdminLoyaltyPoints() {
             </div>
 
             <LoyaltyTransactionsTable
-              transactions={allTransactions}
+              transactions={filteredTransactions}
               isLoading={isLoadingTransactions}
-              showAdjuster={hasAdjustedTransactions}
+              showAdjuster={false}
               onViewDetails={setSelectedTransaction}
             />
 
@@ -289,7 +344,7 @@ export default function AdminLoyaltyPoints() {
               <div className="flex justify-center mt-6">
                 <Button
                   variant="outline"
-                  onClick={() => loadMoreTransactions(20)}
+                  onClick={() => setTransactionsOffset((offset) => offset + 20)}
                   disabled={isLoadingMoreTransactions}
                 >
                   {isLoadingMoreTransactions ? (
@@ -308,6 +363,7 @@ export default function AdminLoyaltyPoints() {
           open={!!selectedLoyaltyPoints}
           onOpenChange={(open) => !open && setSelectedLoyaltyPoints(null)}
           loyaltyPoints={selectedLoyaltyPoints}
+          onAdjusted={() => setRefreshKey((key) => key + 1)}
         />
       )}
 

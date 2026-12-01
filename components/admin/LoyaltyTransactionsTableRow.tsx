@@ -1,6 +1,6 @@
 "use client"
 
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { LoyaltyTransaction } from "./loyalty-types"
 import {
   TableCell,
   TableRow,
@@ -12,32 +12,16 @@ import { format } from "date-fns"
 import { cn } from "@/lib/utils"
 
 interface LoyaltyTransactionsTableRowProps {
-  transaction: Doc<"loyaltyTransactions"> & {
-    customer?: {
-      _id: string
-      name?: string
-      phoneNumber?: string
-      email?: string
-    } | null
-    order?: {
-      _id: string
-      orderNumber?: string
-    } | null
-    adjustedBy?: {
-      _id: string
-      name?: string
-      email?: string
-    } | null
-  }
-  onViewDetails: (transaction: Doc<"loyaltyTransactions">) => void
+  transaction: LoyaltyTransaction
+  onViewDetails: (transaction: LoyaltyTransaction) => void
 }
 
 export const LoyaltyTransactionsTableRow = ({
   transaction,
   onViewDetails,
 }: LoyaltyTransactionsTableRowProps) => {
-  const pointsChange = transaction.points > 0 ? `+${transaction.points}` : `${transaction.points}`
-  const isPositive = transaction.points > 0
+  const pointsChange = transaction.pointsDelta > 0 ? `+${transaction.pointsDelta}` : `${transaction.pointsDelta}`
+  const isPositive = transaction.pointsDelta > 0
 
   return (
     <TableRow>
@@ -45,10 +29,10 @@ export const LoyaltyTransactionsTableRow = ({
         <div className="flex items-center gap-2">
           
           <div>
-            <div className="font-medium">{transaction.customer?.name || "Unknown Customer"}</div>
-            {transaction.customer?.phoneNumber && (
+            <div className="font-medium">{transaction.customerName || "Unknown Customer"}</div>
+            {transaction.customerPhone && (
               <div className="text-xs text-muted-foreground">
-                {transaction.customer.phoneNumber}
+                {transaction.customerPhone}
               </div>
             )}
           </div>
@@ -69,23 +53,17 @@ export const LoyaltyTransactionsTableRow = ({
         {transaction.balanceAfter}
       </TableCell>
       <TableCell className="whitespace-nowrap">
-        {transaction.order ? (
+        {transaction.orderId ? (
           <div className="flex items-center gap-1.5 text-sm">
-            
-            <span className="font-medium">{transaction.order.orderNumber}</span>
+            <span className="font-medium">{transaction.orderNumber || transaction.orderId}</span>
           </div>
         ) : (
           <span className="text-muted-foreground text-sm">—</span>
         )}
       </TableCell>
       <TableCell className="whitespace-nowrap text-sm text-muted-foreground max-w-[200px] truncate">
-        {transaction.description || "—"}
+        {transaction.reason || "—"}
       </TableCell>
-      {transaction.adjustedBy && (
-        <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
-          {transaction.adjustedBy.name || transaction.adjustedBy.email || "Admin"}
-        </TableCell>
-      )}
       <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
         {format(new Date(transaction.createdAt), "MMM d, yyyy HH:mm")}
       </TableCell>

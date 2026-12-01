@@ -1,8 +1,9 @@
 'use client'
 
-import { useState, useMemo } from 'react'
-import { useQuery } from 'convex/react'
-import { api } from '@liderlabs/washlab-backend/api'
+import { useEffect, useState, useMemo } from 'react'
+import { useAuth } from '@clerk/nextjs'
+import { fetchApi } from '@/lib/api-client'
+import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Card } from '@/components/ui/card'
@@ -422,6 +423,7 @@ const allTimeOrderCount  = summary.unsettledOrders.length
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
 export default function AdminCashReconciliationPage() {
+  const { getToken } = useAuth()
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<'all' | 'outstanding' | 'settled'>('all')
  const [from, setFrom] = useState<Date>(new Date('2020-01-01'))
@@ -432,16 +434,87 @@ const [to, setTo]     = useState<Date>(new Date())
   const sinceTs = new Date(from.getFullYear(), from.getMonth(), from.getDate(), 0, 0, 0, 0).getTime()
   const untilTs = new Date(to.getFullYear(), to.getMonth(), to.getDate(), 23, 59, 59, 999).getTime()
 
-  const summaries: BranchSummary[] | undefined = useQuery(
-    (api as any).cashReconciliation.getBranchCashSummariesForAdmin,
-    { sinceTs, untilTs }
-  )
-  const allRecons: Reconciliation[] | undefined = useQuery(
-    (api as any).cashReconciliation.getAllReconciliationsForAdmin
-  )
-  const allDeductions: Deduction[] | undefined = useQuery(
-    (api as any).cashReconciliation.getAllDeductionsForAdmin
-  )
+  const [summaries, setSummaries] = useState<BranchSummary[] | undefined>()
+  const [allRecons, setAllRecons] = useState<Reconciliation[] | undefined>()
+  const [allDeductions, setAllDeductions] = useState<Deduction[] | undefined>()
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const token = await getToken()
+        if (!token) throw new Error('Unable to get an authentication token')
+        const [summaryRows, reconRows, deductionRows] = await Promise.all([
+          fetchApi<Array<{
+            branchId: string; branchName: string; collectedGhs: number; sentGhs: number;
+            deductedGhs: number; outstandingGhs: number
+          }>>(`/v1/admin/reconciliation/summaries?sinceTs=${sinceTs}&untilTs=${untilTs}`, { token }),
+          fetchApi<Array<{
+            id: string; branchId: string; branchName: string; amountSentGhs: number; senderMomoNumber: string;
+            status: string; createdAt: string; completedAt: string | null; paystackReference: string
+          }>>('/v1/admin/reconciliation/history?limit=200', { token }),
+          fetchApi<Array<{
+            id: string; branchId: string; branchName: string; amountGhs: number;
+            reason: string; createdAt: string
+          }>>('/v1/admin/reconciliation/deductions?limit=200', { token }),
+        ])
+        if (!active) return
+        const reconciliations: Reconciliation[] = reconRows.map((row) => ({
+          _id: row.id,
+          branchId: row.branchId,
+          date: row.createdAt.slice(0, 10),
+          amountSent: row.amountSentGhs,
+          senderMomoNumber: row.senderMomoNumber,
+          orderCount: 0,
+          totalCashOrders: 0,
+          status: row.status as Reconciliation['status'],
+          createdAt: new Date(row.createdAt).getTime(),
+          completedAt: row.completedAt ? new Date(row.completedAt).getTime() : undefined,
+          paystackReference: row.paystackReference,
+        }))
+        const deductions: Deduction[] = deductionRows.map((row) => ({
+          _id: row.id,
+          branchId: row.branchId,
+          amount: row.amountGhs,
+          reason: row.reason,
+          createdAt: new Date(row.createdAt).getTime(),
+        }))
+        setAllRecons(reconciliations)
+        setAllDeductions(deductions)
+        setSummaries(summaryRows.map((row) => {
+          const branchRecons = reconciliations.filter((item) => item.branchId === row.branchId)
+          const branchDeductions = deductions.filter((item) => item.branchId === row.branchId)
+          const latestActivity = [...branchRecons.map((item) => item.createdAt), ...branchDeductions.map((item) => item.createdAt)]
+          return {
+            branchId: row.branchId,
+            branchName: row.branchName,
+            totalCollected: row.collectedGhs,
+            totalCollectedAllTime: row.collectedGhs,
+            totalSent: row.sentGhs,
+            totalDeducted: row.deductedGhs,
+            outstanding: row.outstandingGhs,
+            unsettledOrders: [],
+            inProgressRecons: branchRecons.filter((item) => item.status === 'pending' || item.status === 'processing').map((item) => ({
+              _id: item._id,
+              date: item.date,
+              amountSent: item.amountSent,
+              senderMomoNumber: item.senderMomoNumber,
+              orderCount: 0,
+              status: item.status as 'pending' | 'processing',
+              createdAt: item.createdAt,
+              paystackReference: item.paystackReference,
+            })),
+            allDeductions: branchDeductions,
+            lastActivityTs: latestActivity.length ? Math.max(...latestActivity) : null,
+          }
+        }))
+      } catch (error) {
+        if (active) toast.error(error instanceof Error ? error.message : 'Failed to load reconciliation data')
+      }
+    }
+    void load()
+    return () => { active = false }
+  }, [getToken, sinceTs, untilTs])
 
   const filteredSummaries = useMemo(() => {
   if (!summaries) return []

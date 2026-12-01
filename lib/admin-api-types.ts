@@ -112,6 +112,17 @@ export type AdminOrderDetails = {
   updatedAt: string
 }
 
+export type AdminOrderView = AdminOrderDetails & {
+  customerPhoneNumber?: string
+  estimatedWeight?: number | null
+  actualWeight?: number | null
+  totalPrice: number
+  deliveryHall?: string | null
+  deliveryRoom?: string | null
+  deliveryPhoneNumber?: string | null
+  bagCardNumber?: string | null
+}
+
 export type AdminCustomer = {
   id: string
   _id: string

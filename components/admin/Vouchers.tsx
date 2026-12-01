@@ -1,7 +1,7 @@
 'use client';
-import { useState } from 'react';
-import { useQuery, useMutation } from 'convex/react';
-import { api } from '@liderlabs/washlab-backend/api';
+import { useEffect, useState } from 'react';
+import { useAuth } from '@clerk/nextjs';
+import { fetchApi } from '@/lib/api-client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -9,36 +9,89 @@ import { toast } from 'sonner';
 import { Ticket, Plus, Copy, Trash2, Loader2, X, Building2, Globe } from 'lucide-react';
 
 type DiscountType = 'percentage' | 'fixed' | 'free_wash';
+type Branch = { id: string; _id: string; name: string };
+type Voucher = {
+  id: string;
+  _id: string;
+  code: string;
+  name: string | null;
+  branchId: string | null;
+  branchName?: string | null;
+  discountType: DiscountType;
+  discountValue: number;
+  maxUsageCount: number | null;
+  currentUsageCount: number;
+  isActive: boolean;
+};
+type VoucherForm = {
+  code: string;
+  name: string;
+  discountType: DiscountType;
+  discountValue: number | '';
+  usageLimit: number | '';
+  branchScope: 'all' | 'specific';
+  selectedBranchId: string;
+};
+const emptyForm = (): VoucherForm => ({
+  code: '',
+  name: '',
+  discountType: 'percentage',
+  discountValue: 10,
+  usageLimit: 100,
+  branchScope: 'all',
+  selectedBranchId: '',
+});
 
 const Vouchers = () => {
+  const { getToken, isLoaded, isSignedIn } = useAuth();
   const [showAddForm, setShowAddForm] = useState(false);
-  const [form, setForm] = useState({
-    code: '',
-    name: '',
-    discountType: 'percentage' as DiscountType,
-    discountValue: '' as any,
-    usageLimit: '' as any,
-    description: '',
-    branchScope: 'all' as 'all' | 'specific',
-    selectedBranchId: '' as string,
-  });
+  const [form, setForm] = useState<VoucherForm>(emptyForm);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [editingVoucher, setEditingVoucher] = useState<any>(null);
-  const [editForm, setEditForm] = useState<any>(null);
+  const [editingVoucher, setEditingVoucher] = useState<Voucher | null>(null);
+  const [editForm, setEditForm] = useState<VoucherForm | null>(null);
   const [isEditSubmitting, setIsEditSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [vouchers, setVouchers] = useState<Voucher[] | null>(null);
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
-  const vouchersData = useQuery((api as any).vouchers.getAll, { includeInactive: true });
-  const vouchers = vouchersData?.page ?? [];
+  useEffect(() => {
+    let active = true;
+    if (!isLoaded) return;
+    if (!isSignedIn) {
+      setVouchers([]);
+      setLoadError('Sign in to manage vouchers.');
+      return;
+    }
 
-  const branches: any[] = useQuery((api as any).branches.getActive) ?? [];
-
-  const createVoucher = useMutation((api as any).vouchers.create);
-  const updateVoucher = useMutation((api as any).vouchers.update);
+    const load = async () => {
+      try {
+        const token = await getToken();
+        if (!token) throw new Error('Unable to get an authentication token');
+        const [voucherRows, branchRows] = await Promise.all([
+          fetchApi<Voucher[]>('/v1/admin/vouchers?limit=200&offset=0', { token }),
+          fetchApi<Branch[]>('/v1/admin/branches?limit=200&offset=0', { token }),
+        ]);
+        if (active) {
+          setVouchers(voucherRows);
+          setBranches(branchRows);
+          setLoadError(null);
+        }
+      } catch (error) {
+        if (active) {
+          setVouchers([]);
+          setLoadError(error instanceof Error ? error.message : 'Unable to load vouchers');
+        }
+      }
+    };
+    void load();
+    return () => { active = false; };
+  }, [getToken, isLoaded, isSignedIn, refreshKey]);
 
   const getBranchName = (branchId: string) => {
-    const b = branches.find((b: any) => b._id === branchId);
-    return b ? b.name : branchId;
+    const branch = branches.find((item) => item._id === branchId || item.id === branchId);
+    return branch?.name ?? branchId;
   };
 
   const copyCode = (code: string) => {
@@ -48,10 +101,17 @@ const Vouchers = () => {
 
   const toggleVoucher = async (voucherId: string, isActive: boolean) => {
     try {
-      await updateVoucher({ voucherId: voucherId as any, isActive: !isActive });
+      const token = await getToken();
+      if (!token) throw new Error('Unable to get an authentication token');
+      await fetchApi(`/v1/admin/vouchers/${encodeURIComponent(voucherId)}`, {
+        method: 'PATCH',
+        token,
+        body: { isActive: !isActive },
+      });
       toast.success(`Voucher ${!isActive ? 'enabled' : 'disabled'}`);
-    } catch (e: any) {
-      toast.error(e?.message || 'Failed to update voucher');
+      setRefreshKey((key) => key + 1);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to update voucher');
     }
   };
 
@@ -59,52 +119,62 @@ const Vouchers = () => {
     if (!confirm("Delete this voucher? This cannot be undone.")) return;
     setDeletingId(voucherId);
     try {
-      await updateVoucher({ voucherId: voucherId as any, isDeleted: true });
+      const token = await getToken();
+      if (!token) throw new Error('Unable to get an authentication token');
+      await fetchApi(`/v1/admin/vouchers/${encodeURIComponent(voucherId)}`, { method: 'DELETE', token });
       toast.success("Voucher deleted");
-    } catch (e: any) {
-      toast.error(e?.message || "Failed to delete voucher");
+      setRefreshKey((key) => key + 1);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to delete voucher");
     } finally {
       setDeletingId(null);
     }
   };
 
-  const openEdit = (voucher: any) => {
-    const hasBranches = voucher.applicableBranches && voucher.applicableBranches.length > 0;
+  const openEdit = (voucher: Voucher) => {
     setEditingVoucher(voucher);
     setEditForm({
       code: voucher.code,
       name: voucher.name || "",
       discountType: voucher.discountType,
       discountValue: voucher.discountValue,
-      usageLimit: voucher.usageLimit,
-      description: voucher.description || "",
-      branchScope: hasBranches ? 'specific' : 'all',
-      selectedBranchId: hasBranches ? voucher.applicableBranches[0] : '',
+      usageLimit: voucher.maxUsageCount ?? '',
+      branchScope: voucher.branchId ? 'specific' : 'all',
+      selectedBranchId: voucher.branchId ?? '',
     });
   };
 
   const handleEdit = async () => {
     if (!editingVoucher || !editForm) return;
+    if (editForm.discountType !== 'free_wash' && (editForm.discountValue === '' || editForm.discountValue <= 0)) {
+      toast.error('Discount value must be greater than 0');
+      return;
+    }
+    if (editForm.usageLimit !== '' && editForm.usageLimit < 1) {
+      toast.error('Usage limit must be greater than 0');
+      return;
+    }
     setIsEditSubmitting(true);
     try {
-      const applicableBranches = editForm.branchScope === 'specific' && editForm.selectedBranchId
-        ? [editForm.selectedBranchId]
-        : [];
-      await updateVoucher({
-        voucherId: editingVoucher._id as any,
-        name: editForm.name || undefined,
-        discountType: editForm.discountType,
-        discountValue: editForm.discountValue,
-        usageLimit: editForm.usageLimit,
-        description: editForm.description || undefined,
-        isActive: editingVoucher.isActive,
-        applicableBranches: applicableBranches.length > 0 ? applicableBranches as any : [],
+      const token = await getToken();
+      if (!token) throw new Error('Unable to get an authentication token');
+      await fetchApi(`/v1/admin/vouchers/${encodeURIComponent(editingVoucher.id)}`, {
+        method: 'PATCH',
+        token,
+        body: {
+          name: editForm.name || undefined,
+          discountType: editForm.discountType,
+          discountValue: editForm.discountType === 'free_wash' ? 1 : Number(editForm.discountValue),
+          maxUsageCount: editForm.usageLimit === '' ? undefined : Number(editForm.usageLimit),
+          isActive: editingVoucher.isActive,
+        },
       });
       toast.success("Voucher updated!");
       setEditingVoucher(null);
       setEditForm(null);
-    } catch (e: any) {
-      toast.error(e?.message || "Failed to update voucher");
+      setRefreshKey((key) => key + 1);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to update voucher");
     } finally {
       setIsEditSubmitting(false);
     }
@@ -112,27 +182,31 @@ const Vouchers = () => {
 
   const handleCreate = async () => {
     if (!form.code.trim()) { toast.error('Code is required'); return; }
-    if (form.discountValue <= 0) { toast.error('Discount value must be greater than 0'); return; }
+    if (form.discountType !== 'free_wash' && (form.discountValue === '' || form.discountValue <= 0)) { toast.error('Discount value must be greater than 0'); return; }
+    if (form.usageLimit === '' || form.usageLimit < 1) { toast.error('Usage limit must be greater than 0'); return; }
     if (form.branchScope === 'specific' && !form.selectedBranchId) { toast.error('Please select a branch'); return; }
     setIsSubmitting(true);
     try {
-      const applicableBranches = form.branchScope === 'specific' && form.selectedBranchId
-        ? [form.selectedBranchId]
-        : [];
-      await createVoucher({
-        code: form.code.trim().toUpperCase(),
-        name: form.name || undefined,
-        discountType: form.discountType,
-        discountValue: form.discountValue,
-        usageLimit: form.usageLimit,
-        description: form.description || undefined,
-        applicableBranches: applicableBranches.length > 0 ? applicableBranches as any : undefined,
+      const token = await getToken();
+      if (!token) throw new Error('Unable to get an authentication token');
+      await fetchApi('/v1/admin/vouchers', {
+        method: 'POST',
+        token,
+        body: {
+          code: form.code.trim().toUpperCase(),
+          name: form.name || undefined,
+          discountType: form.discountType,
+          discountValue: form.discountType === 'free_wash' ? 1 : Number(form.discountValue),
+          maxUsageCount: Number(form.usageLimit),
+          branchId: form.branchScope === 'specific' ? form.selectedBranchId : undefined,
+        },
       });
       toast.success('Voucher created!');
       setShowAddForm(false);
-      setForm({ code: '', name: '', discountType: 'percentage', discountValue: 10, usageLimit: 100, description: '', branchScope: 'all', selectedBranchId: '' });
-    } catch (e: any) {
-      toast.error(e?.message || 'Failed to create voucher');
+      setForm(emptyForm());
+      setRefreshKey((key) => key + 1);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to create voucher');
     } finally {
       setIsSubmitting(false);
     }
@@ -166,7 +240,7 @@ const Vouchers = () => {
           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
         >
           <option value="">Select a branch...</option>
-          {branches.map((b: any) => (
+          {branches.map((b) => (
             <option key={b._id} value={b._id}>{b.name}</option>
           ))}
         </select>
@@ -213,16 +287,12 @@ const Vouchers = () => {
             {form.discountType !== 'free_wash' && (
               <div>
                 <Label>{form.discountType === 'percentage' ? 'Percentage (%)' : 'Amount (GHS)'} *</Label>
-                <Input type="number" value={form.discountValue} onChange={(e) => setForm({ ...form, discountValue: e.target.value === '' ? '' as any : parseFloat(e.target.value) || 0 })} className="mt-1" placeholder="e.g. 10" />
+                <Input type="number" min="0.01" value={form.discountValue} onChange={(e) => setForm({ ...form, discountValue: e.target.value === '' ? '' : parseFloat(e.target.value) || 0 })} className="mt-1" placeholder="e.g. 10" />
               </div>
             )}
             <div>
               <Label>Usage Limit *</Label>
-              <Input type="number" value={form.usageLimit} onChange={(e) => setForm({ ...form, usageLimit: e.target.value === '' ? '' as any : parseInt(e.target.value) || 1 })} className="mt-1" placeholder="e.g. 100" />
-            </div>
-            <div>
-              <Label>Description (optional)</Label>
-              <Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Internal notes" className="mt-1" />
+              <Input type="number" min="1" value={form.usageLimit} onChange={(e) => setForm({ ...form, usageLimit: e.target.value === '' ? '' : parseInt(e.target.value, 10) || 1 })} className="mt-1" placeholder="e.g. 100" />
             </div>
             <BranchScopeSelector
               scope={form.branchScope}
@@ -259,7 +329,12 @@ const Vouchers = () => {
               </div>
               <div>
                 <Label>Discount Type</Label>
-                <select value={editForm.discountType} onChange={(e) => setEditForm({ ...editForm, discountType: e.target.value })} className="mt-1 w-full px-3 py-2 rounded-lg border border-border bg-background text-sm">
+                <select value={editForm.discountType} onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === 'percentage' || value === 'fixed' || value === 'free_wash') {
+                    setEditForm({ ...editForm, discountType: value });
+                  }
+                }} className="mt-1 w-full px-3 py-2 rounded-lg border border-border bg-background text-sm">
                   <option value="percentage">Percentage (%)</option>
                   <option value="fixed">Fixed Amount (GHS)</option>
                   <option value="free_wash">Free Wash</option>
@@ -268,22 +343,16 @@ const Vouchers = () => {
               {editForm.discountType !== "free_wash" && (
                 <div>
                   <Label>{editForm.discountType === "percentage" ? "Percentage (%)" : "Amount (GHS)"}</Label>
-                  <Input type="number" value={editForm.discountValue} onChange={(e) => setEditForm({ ...editForm, discountValue: e.target.value === '' ? '' as any : parseFloat(e.target.value) || 0 })} className="mt-1" placeholder="e.g. 10" />
+                  <Input type="number" min="0.01" value={editForm.discountValue} onChange={(e) => setEditForm({ ...editForm, discountValue: e.target.value === '' ? '' : parseFloat(e.target.value) || 0 })} className="mt-1" placeholder="e.g. 10" />
                 </div>
               )}
               <div>
                 <Label>Usage Limit</Label>
-                <Input type="number" value={editForm.usageLimit} onChange={(e) => setEditForm({ ...editForm, usageLimit: e.target.value === '' ? '' as any : parseInt(e.target.value) || 1 })} className="mt-1" placeholder="e.g. 100" />
+                <Input type="number" min="1" value={editForm.usageLimit} onChange={(e) => setEditForm({ ...editForm, usageLimit: e.target.value === '' ? '' : parseInt(e.target.value, 10) || 1 })} className="mt-1" placeholder="e.g. 100" />
               </div>
-              <div>
-                <Label>Description (optional)</Label>
-                <Input value={editForm.description} onChange={(e) => setEditForm({ ...editForm, description: e.target.value })} placeholder="Internal notes" className="mt-1" />
-              </div>
-              <BranchScopeSelector
-                scope={editForm.branchScope}
-                branchId={editForm.selectedBranchId}
-                onChange={(s, b) => setEditForm({ ...editForm, branchScope: s, selectedBranchId: b })}
-              />
+              <p className="sm:col-span-2 text-sm text-muted-foreground">
+                Available at: {editingVoucher.branchId ? getBranchName(editingVoucher.branchId) : 'All Branches'}
+              </p>
             </div>
             <div className="flex gap-3 justify-end">
               <Button variant="outline" onClick={() => { setEditingVoucher(null); setEditForm(null); }}>Cancel</Button>
@@ -296,7 +365,9 @@ const Vouchers = () => {
         </div>
       )}
 
-      {vouchersData === undefined ? (
+      {loadError && <p className="mb-4 text-sm text-destructive">{loadError}</p>}
+
+      {vouchers === null ? (
         <div className="flex items-center justify-center py-20">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
@@ -307,8 +378,9 @@ const Vouchers = () => {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {vouchers.map((voucher: any) => {
-            const isBranchSpecific = voucher.applicableBranches && voucher.applicableBranches.length > 0;
+          {vouchers.map((voucher) => {
+            const branchId = voucher.branchId;
+            const isBranchSpecific = branchId !== null;
             return (
               <div key={voucher._id} className={`bg-card rounded-xl border p-6 ${voucher.isActive ? 'border-border' : 'border-border/50 opacity-60'}`}>
                 <div className="flex items-start justify-between mb-4">
@@ -321,7 +393,7 @@ const Vouchers = () => {
                     </span>
                     <span className={`text-xs px-2 py-1 rounded-full flex items-center gap-1 ${isBranchSpecific ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400' : 'bg-muted text-muted-foreground'}`}>
                       {isBranchSpecific ? <Building2 className="w-3 h-3" /> : <Globe className="w-3 h-3" />}
-                      {isBranchSpecific ? getBranchName(voucher.applicableBranches[0]) : 'All Branches'}
+                      {branchId ? getBranchName(branchId) : 'All Branches'}
                     </span>
                   </div>
                 </div>
@@ -338,21 +410,29 @@ const Vouchers = () => {
                 <div className="pt-4 border-t border-border space-y-3">
                   <div>
                     <div className="flex items-center justify-between mb-1">
-                      <span className="text-xs text-muted-foreground">{voucher.usedCount ?? 0} / {voucher.usageLimit} used</span>
-                      <span className="text-xs text-muted-foreground">{Math.round(((voucher.usedCount ?? 0) / voucher.usageLimit) * 100)}%</span>
+                      <span className="text-xs text-muted-foreground">
+                        {voucher.currentUsageCount} / {voucher.maxUsageCount ?? 'Unlimited'} used
+                      </span>
+                      {voucher.maxUsageCount && (
+                        <span className="text-xs text-muted-foreground">
+                          {Math.round((voucher.currentUsageCount / voucher.maxUsageCount) * 100)}%
+                        </span>
+                      )}
                     </div>
-                    <div className="w-full bg-muted rounded-full h-1.5">
-                      <div className="bg-primary h-1.5 rounded-full transition-all" style={{ width: `${Math.min(100, Math.round(((voucher.usedCount ?? 0) / voucher.usageLimit) * 100))}%` }} />
-                    </div>
+                    {voucher.maxUsageCount && (
+                      <div className="w-full bg-muted rounded-full h-1.5">
+                        <div className="bg-primary h-1.5 rounded-full transition-all" style={{ width: `${Math.min(100, Math.round((voucher.currentUsageCount / voucher.maxUsageCount) * 100))}%` }} />
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center justify-between gap-2">
-                    <Button variant="ghost" size="sm" onClick={() => toggleVoucher(voucher._id, voucher.isActive)} className={voucher.isActive ? "text-amber-600 hover:text-amber-700" : "text-green-600 hover:text-green-700"}>
+                    <Button variant="ghost" size="sm" onClick={() => toggleVoucher(voucher.id, voucher.isActive)} className={voucher.isActive ? "text-amber-600 hover:text-amber-700" : "text-green-600 hover:text-green-700"}>
                       {voucher.isActive ? "Disable" : "Enable"}
                     </Button>
                     <div className="flex gap-1">
                       <Button variant="ghost" size="sm" onClick={() => openEdit(voucher)} className="text-muted-foreground hover:text-foreground">Edit</Button>
-                      <Button variant="ghost" size="sm" onClick={() => handleDelete(voucher._id)} disabled={deletingId === voucher._id} className="text-destructive hover:text-destructive">
-                        {deletingId === voucher._id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                      <Button variant="ghost" size="sm" onClick={() => handleDelete(voucher.id)} disabled={deletingId === voucher.id} className="text-destructive hover:text-destructive">
+                        {deletingId === voucher.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
                       </Button>
                     </div>
                   </div>

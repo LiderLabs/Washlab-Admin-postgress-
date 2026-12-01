@@ -1,8 +1,8 @@
 'use client'
 
-import { useState, useMemo } from "react"
-import { useQuery, useMutation, useConvexAuth, usePaginatedQuery } from "convex/react"
-import { api } from "@liderlabs/washlab-backend/api"
+import { useEffect, useState, useMemo } from "react"
+import { useAuth } from "@clerk/nextjs"
+import { fetchApi } from "@/lib/api-client"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -28,16 +28,41 @@ const QUICK_TICKET_TYPES = [
   "Water leaking", "Not draining", "Noisy", "Not starting",
 ]
 
-const AdminMaintenance = () => {
-  const { isAuthenticated } = useConvexAuth()
-  const adminId = (useQuery(api.admin.getCurrentUser) as any)?._id
+type Branch = { id: string; _id: string; name: string }
+type Machine = {
+  id: string
+  _id: string
+  name: string
+  displayName: string | null
+  serialNumber: string | null
+  otherDetails: string | null
+  isActive: boolean
+}
+type MaintenanceTicket = {
+  id: string
+  _id: string
+  branchId: string
+  machineId: string | null
+  machineName: string
+  displayName: string | null
+  serialNumber: string | null
+  otherDetails: string | null
+  faultTypes: string[]
+  description: string | null
+  status: string
+  reportedAt: string
+  reportedBy: string | null
+  fixedAt: string | null
+  fixedBy: string | null
+}
 
-  const { results: branches } = usePaginatedQuery(
-    api.admin.getBranches,
-    isAuthenticated ? { includeInactive: undefined } : "skip",
-    { initialNumItems: 100 }
-  )
-  const branchList = branches ?? []
+const AdminMaintenance = () => {
+  const { getToken, isLoaded, isSignedIn } = useAuth()
+  const [branchList, setBranchList] = useState<Branch[]>([])
+  const [allTicketsRaw, setAllTicketsRaw] = useState<MaintenanceTicket[] | null>(null)
+  const [machines, setMachines] = useState<Machine[]>([])
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [refreshKey, setRefreshKey] = useState(0)
 
   const [selectedBranchId, setSelectedBranchId] = useState<string>("all")
   const [statusFilter, setStatusFilter]         = useState<"all" | "open" | "fixed">("all")
@@ -50,53 +75,126 @@ const AdminMaintenance = () => {
   const [addTicketTypes, setAddTicketTypes] = useState<string[]>([])
   const [addDescription, setAddDescription] = useState("")
   const [adding, setAdding]                 = useState(false)
+  const [actionTicketId, setActionTicketId] = useState<string | null>(null)
+  const [isDeleting, setIsDeleting] = useState(false)
 
-  // Machines for the selected branch in the modal (active only)
-  const branchMachines = useQuery(
-    (api as any).branchMachines.getActiveMachines,
-    addBranchId ? { branchId: addBranchId as any } : "skip"
-  ) ?? []
+  useEffect(() => {
+    let active = true
+    if (!isLoaded) return
+    if (!isSignedIn) {
+      setAllTicketsRaw([])
+      setLoadError("Sign in to view maintenance tickets.")
+      return
+    }
 
-  const allTicketsRaw = useQuery(
-    (api as any).maintenanceTickets.listTickets,
-    isAuthenticated ? {} : "skip"
-  ) ?? []
+    const load = async () => {
+      try {
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        const [branches, initialTickets] = await Promise.all([
+          fetchApi<Branch[]>("/v1/admin/branches?limit=200&offset=0", { token }),
+          fetchApi<MaintenanceTicket[]>("/v1/admin/maintenance/tickets?limit=200&offset=0", { token }),
+        ])
+        const tickets = [...initialTickets]
+        for (let offset = initialTickets.length; initialTickets.length === 200; offset += 200) {
+          const page = await fetchApi<MaintenanceTicket[]>(
+            `/v1/admin/maintenance/tickets?limit=200&offset=${offset}`,
+            { token }
+          )
+          tickets.push(...page)
+          if (page.length < 200) break
+        }
+        if (active) {
+          setBranchList(branches)
+          setAllTicketsRaw(tickets)
+          setLoadError(null)
+        }
+      } catch (error) {
+        if (active) {
+          setAllTicketsRaw([])
+          setLoadError(error instanceof Error ? error.message : "Unable to load maintenance tickets")
+        }
+      }
+    }
+    void load()
+    return () => { active = false }
+  }, [getToken, isLoaded, isSignedIn, refreshKey])
+
+  useEffect(() => {
+    let active = true
+    if (!addBranchId || !isLoaded || !isSignedIn) {
+      setMachines([])
+      return
+    }
+    const loadMachines = async () => {
+      try {
+        const token = await getToken()
+        if (!token) throw new Error("Unable to get an authentication token")
+        const result = await fetchApi<Machine[]>(
+          `/v1/admin/branches/${encodeURIComponent(addBranchId)}/machines?limit=200&offset=0`,
+          { token }
+        )
+        if (active) {
+          setMachines(result.filter((machine) => machine.isActive))
+          setLoadError(null)
+        }
+      } catch (error) {
+        if (active) {
+          setMachines([])
+          setLoadError(error instanceof Error ? error.message : "Unable to load machines")
+        }
+      }
+    }
+    void loadMachines()
+    return () => { active = false }
+  }, [addBranchId, getToken, isLoaded, isSignedIn])
 
   const tickets = useMemo(() => {
-    let result = allTicketsRaw as any[]
+    let result = allTicketsRaw ?? []
     if (selectedBranchId !== "all") {
-      result = result.filter((t: any) => t.branchId === selectedBranchId)
+      result = result.filter((ticket) => ticket.branchId === selectedBranchId)
     }
     if (statusFilter !== "all") {
-      result = result.filter((t: any) => t.status === statusFilter)
+      result = result.filter((ticket) => ticket.status === statusFilter)
     }
     return result
   }, [allTicketsRaw, selectedBranchId, statusFilter])
 
-  const markFixed    = useMutation((api as any).maintenanceTickets.markFixed)
-  const deleteTicket = useMutation((api as any).maintenanceTickets.deleteTicket)
-  const reportFault  = useMutation((api as any).maintenanceTickets.reportFault)
-
   const getBranchName = (branchId: string) => {
-    const b = (branchList as any[]).find((b: any) => b._id === branchId)
+    const b = branchList.find((b) => b._id === branchId || b.id === branchId)
     return b?.name ?? "Unknown Branch"
   }
 
   const handleMarkFixed = async (ticketId: string) => {
-    if (!adminId) { toast.error("Not authenticated"); return }
+    setActionTicketId(ticketId)
     try {
-      await markFixed({ ticketId: ticketId as any, adminId })
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi(`/v1/admin/maintenance/tickets/${encodeURIComponent(ticketId)}/resolve`, { method: "POST", token })
       toast.success("Ticket marked as resolved")
-    } catch (e: any) { toast.error(e.message || "Failed to update") }
+      setRefreshKey((key) => key + 1)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to update ticket")
+    } finally {
+      setActionTicketId(null)
+    }
   }
 
   const handleDelete = async () => {
-    if (!ticketToDelete || !adminId) return
+    if (!ticketToDelete) return
+    setIsDeleting(true)
     try {
-      await deleteTicket({ ticketId: ticketToDelete as any, adminId })
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi(`/v1/admin/maintenance/tickets/${encodeURIComponent(ticketToDelete)}`, { method: "DELETE", token })
       toast.success("Ticket deleted")
       setTicketToDelete(null)
-    } catch (e: any) { toast.error(e.message || "Failed to delete") }
+      setRefreshKey((key) => key + 1)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to delete ticket")
+    } finally {
+      setIsDeleting(false)
+    }
   }
 
   const handleAddTicket = async () => {
@@ -105,36 +203,37 @@ const AdminMaintenance = () => {
     if (addTicketTypes.length === 0 && !addDescription.trim()) {
       toast.error("Select an issue type or describe the problem"); return
     }
-    // Find the machine — store full name + displayName so admin sees detail
-    const machine = (branchMachines as any[]).find((m: any) => m._id === addMachineId)
     setAdding(true)
     try {
-      await reportFault({
-        branchId:      addBranchId as any,
-        machineId:     addMachineId as any,
-        // machineName stores the internal full name
-        machineName:   machine?.name ?? addMachineId,
-        // displayName is what the attendant saw when they selected
-        displayName:   machine?.displayName ?? machine?.name ?? addMachineId,
-        serialNumber:  machine?.serialNumber,
-        otherDetails:  machine?.otherDetails,
-        faultTypes:    addTicketTypes,
-        description:   addDescription.trim() || undefined,
-        reportedBy:    "Admin",
+      const token = await getToken()
+      if (!token) throw new Error("Unable to get an authentication token")
+      await fetchApi("/v1/admin/maintenance/tickets", {
+        method: "POST",
+        token,
+        body: {
+          branchId: addBranchId,
+          machineId: addMachineId,
+          faultTypes: addTicketTypes,
+          description: addDescription.trim() || undefined,
+        },
       })
       toast.success("Ticket opened")
       setShowAddTicket(false)
       setAddBranchId(""); setAddMachineId(""); setAddTicketTypes([]); setAddDescription("")
-    } catch (e: any) { toast.error(e.message || "Failed to open ticket") }
-    setAdding(false)
+      setRefreshKey((key) => key + 1)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to open ticket")
+    } finally {
+      setAdding(false)
+    }
   }
 
-  const allTickets   = allTicketsRaw as any[]
-  const openTickets  = allTickets.filter((t: any) => t.status === "open")
-  const fixedTickets = allTickets.filter((t: any) => t.status === "fixed")
+  const allTickets   = allTicketsRaw ?? []
+  const openTickets  = allTickets.filter((ticket) => ticket.status === "open")
+  const fixedTickets = allTickets.filter((ticket) => ticket.status === "fixed")
 
   const ticketBreakdown = QUICK_TICKET_TYPES.reduce<Record<string, number>>((acc, f) => {
-    acc[f] = openTickets.filter(t => t.faultTypes?.includes(f)).length
+    acc[f] = openTickets.filter((ticket) => ticket.faultTypes.includes(f)).length
     return acc
   }, {})
   const topTicketTypes = Object.entries(ticketBreakdown)
@@ -156,6 +255,8 @@ const AdminMaintenance = () => {
           <Plus className="w-4 h-4" /> Open Ticket
         </Button>
       </div>
+
+      {loadError && <p className="mb-4 text-sm text-destructive">{loadError}</p>}
 
       {/* -- Stat cards -- */}
       <div className="space-y-3 mb-6">
@@ -260,7 +361,7 @@ const AdminMaintenance = () => {
       </Card>
 
       {/* -- Ticket list -- */}
-      {allTicketsRaw === undefined ? (
+      {allTicketsRaw === null ? (
         <Card><CardContent className="flex items-center justify-center py-12"><Loader2 className="h-8 w-8 animate-spin text-muted-foreground" /></CardContent></Card>
       ) : tickets.length === 0 ? (
         <Card>
@@ -364,8 +465,8 @@ const AdminMaintenance = () => {
 
                         <div className="flex items-center gap-2">
                           {isOpen && (
-                            <Button size="sm" className="h-8 text-xs bg-green-500 hover:bg-green-600 text-white" onClick={() => handleMarkFixed(ticket._id)}>
-                              <CheckCircle2 className="w-3.5 h-3.5 mr-1.5" /> Mark Resolved
+                            <Button size="sm" className="h-8 text-xs bg-green-500 hover:bg-green-600 text-white" onClick={() => handleMarkFixed(ticket._id)} disabled={actionTicketId === ticket._id}>
+                              {actionTicketId === ticket._id ? <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 mr-1.5" />} Mark Resolved
                             </Button>
                           )}
                           <Button size="sm" variant="ghost" className="h-8 w-8 p-0 text-muted-foreground hover:text-destructive" onClick={() => setTicketToDelete(ticket._id)}>
@@ -413,7 +514,7 @@ const AdminMaintenance = () => {
                 className="mt-1.5 w-full h-9 rounded-md border border-input bg-background px-3 text-sm focus:outline-none focus:ring-1 focus:ring-ring disabled:opacity-50"
               >
                 <option value="">Select machine…</option>
-                {(branchMachines as any[]).map((m: any) => (
+                {machines.map((m) => (
                   <option key={m._id} value={m._id}>
                     {m.displayName}{m.name !== m.displayName ? ` — ${m.name}` : ""}
                     {m.serialNumber ? ` (SN: ${m.serialNumber})` : ""}
@@ -478,9 +579,9 @@ const AdminMaintenance = () => {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setTicketToDelete(null)}>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
-              Delete
+            <AlertDialogCancel onClick={() => setTicketToDelete(null)} disabled={isDeleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={handleDelete} disabled={isDeleting} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
+              {isDeleting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}Delete
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

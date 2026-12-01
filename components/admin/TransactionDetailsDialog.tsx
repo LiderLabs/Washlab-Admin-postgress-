@@ -1,6 +1,6 @@
 "use client"
 
-import { Doc } from "@liderlabs/washlab-backend/dataModel"
+import type { LoyaltyTransaction } from "./loyalty-types"
 import {
   Dialog,
   DialogContent,
@@ -19,7 +19,7 @@ import { Separator } from "@/components/ui/separator"
 interface TransactionDetailsDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  transaction: Doc<"loyaltyTransactions">
+  transaction: LoyaltyTransaction
 }
 
 export const TransactionDetailsDialog = ({
@@ -27,8 +27,8 @@ export const TransactionDetailsDialog = ({
   onOpenChange,
   transaction,
 }: TransactionDetailsDialogProps) => {
-  const pointsChange = transaction.points > 0 ? `+${transaction.points}` : `${transaction.points}`
-  const isPositive = transaction.points > 0
+  const pointsChange = transaction.pointsDelta > 0 ? `+${transaction.pointsDelta}` : `${transaction.pointsDelta}`
+  const isPositive = transaction.pointsDelta > 0
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -77,7 +77,7 @@ export const TransactionDetailsDialog = ({
             <div className="text-lg font-semibold">{transaction.balanceAfter} points</div>
           </div>
 
-          {transaction.description && (
+          {transaction.reason && (
             <>
               <Separator />
               <div className="space-y-2">
@@ -85,7 +85,7 @@ export const TransactionDetailsDialog = ({
                   <FileText className="h-4 w-4" />
                   <span>Description</span>
                 </div>
-                <p className="text-sm">{transaction.description}</p>
+                <p className="text-sm">{transaction.reason}</p>
               </div>
             </>
           )}
